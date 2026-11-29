@@ -158,7 +158,7 @@ def fetch_historical_funding(symbol: str, days: int = 90, refresh: bool = False)
     if not rows:
         return pd.Series(dtype=float)
     fdf = pd.DataFrame(rows)
-    fdf['fundingTime'] = pd.to_datetime(fdf['fundingTime'].astype('int64'), unit='ms', utc=True).dt.round('1h')
+    fdf['fundingTime'] = pd.to_datetime(fdf['fundingTime'].astype('int64'), unit='ms', utc=True).dt.round('1min')
     fdf['fundingRate'] = fdf['fundingRate'].astype(float)
     fdf = fdf.drop_duplicates(subset=['fundingTime']).set_index('fundingTime').sort_index()
     fdf[['fundingRate']].to_csv(cache_file)
@@ -174,7 +174,8 @@ class StrategyBacktester:
                  market: str = None,
                  leverage: float = None,
                  direction: str = None,
-                 enable_cta_trend: bool = None):
+                 enable_cta_trend: bool = None,
+                 use_risk_sizing: bool = None):
         self.initial_capital = initial_capital
         self.capital = initial_capital
         self.trade_size_usdt = trade_size_usdt
@@ -184,7 +185,10 @@ class StrategyBacktester:
         if not self.is_futures:
             self.leverage = 1.0
         self.direction = str(direction or (getattr(cfg, 'FUTURES_DIRECTION', 'both') if self.is_futures else 'long_only')).lower()
-        self.enable_cta_trend = bool(enable_cta_trend if enable_cta_trend is not None else False)
+        self.enable_cta_trend = bool(
+            enable_cta_trend if enable_cta_trend is not None else getattr(cfg, 'ENABLE_CTA_TREND_ENGINE', False)
+        )
+        self.use_risk_sizing = bool(use_risk_sizing if use_risk_sizing is not None else self.is_futures)
         eff_fee = float(fee_pct) if fee_pct is not None else (0.05 if self.is_futures else 0.10)
         self.fee_pct = eff_fee / 100.0
         self.slippage_pct = slippage_pct / 100.0
@@ -230,7 +234,7 @@ class StrategyBacktester:
         fund_ffill = None
         if self.is_futures and funding_series is not None and not funding_series.empty and isinstance(df.index, pd.DatetimeIndex):
             fs = funding_series.copy()
-            fs.index = fs.index.round('1h')
+            fs.index = fs.index.round('1min')
             fund_clean = fs[~fs.index.duplicated(keep='last')]
             fund_ffill = fund_clean.reindex(df.index, method='ffill').fillna(0.0) * 100.0
 
@@ -337,17 +341,29 @@ class StrategyBacktester:
             and isinstance(btc_df.index, pd.DatetimeIndex)
             and not btc_df.empty
         ):
-            btc_1h = btc_df.resample('1h').agg({'close': 'last'}).dropna()
-            btc_ema_period = int(getattr(cfg, 'BTC_REGIME_EMA_PERIOD', 200))
-            if len(btc_1h) >= btc_ema_period:
-                btc_ema = btc_1h['close'].ewm(span=btc_ema_period, adjust=False).mean()
-                btc_bull_1h = (btc_1h['close'] >= btc_ema).copy()
-                # Shift 1h open_time by +1h so bar i only evaluates completed 1h BTC candles
-                btc_bull_1h.index = btc_bull_1h.index + pd.Timedelta(hours=1)
-                btc_bull_aligned = btc_bull_1h.reindex(df.index, method='ffill').fillna(False).astype(bool)
-            else:
-                # Fail closed when BTC history < EMA period (matches scanner.check_btc_regime)
-                btc_bull_aligned = pd.Series(False, index=df.index, dtype=bool)
+            fut_reg_tf = str(getattr(cfg, 'FUTURES_BTC_REGIME_INTERVAL', '4h') or '4h')
+            fut_reg_ema = int(getattr(cfg, 'FUTURES_BTC_REGIME_EMA_PERIOD', 180) or 180)
+            used_4h_reg = False
+            if self.is_futures and fut_reg_tf == '4h':
+                btc_4h = btc_df.resample('4h').agg({'close': 'last'}).dropna()
+                if len(btc_4h) >= fut_reg_ema:
+                    btc_ema4 = btc_4h['close'].ewm(span=fut_reg_ema, adjust=False).mean()
+                    btc_bull_4h = (btc_4h['close'] >= btc_ema4).copy()
+                    btc_bull_4h.index = btc_bull_4h.index + pd.Timedelta(hours=4)
+                    btc_bull_aligned = btc_bull_4h.reindex(df.index, method='ffill').fillna(False).astype(bool)
+                    used_4h_reg = True
+            if not used_4h_reg:
+                btc_1h = btc_df.resample('1h').agg({'close': 'last'}).dropna()
+                btc_ema_period = int(getattr(cfg, 'BTC_REGIME_EMA_PERIOD', 200))
+                if len(btc_1h) >= btc_ema_period:
+                    btc_ema = btc_1h['close'].ewm(span=btc_ema_period, adjust=False).mean()
+                    btc_bull_1h = (btc_1h['close'] >= btc_ema).copy()
+                    # Shift 1h open_time by +1h so bar i only evaluates completed 1h BTC candles
+                    btc_bull_1h.index = btc_bull_1h.index + pd.Timedelta(hours=1)
+                    btc_bull_aligned = btc_bull_1h.reindex(df.index, method='ffill').fillna(False).astype(bool)
+                else:
+                    # Fail closed when BTC history < EMA period (matches scanner.check_btc_regime)
+                    btc_bull_aligned = pd.Series(False, index=df.index, dtype=bool)
 
         position = None
         cooldown_until_idx = 0
@@ -389,7 +405,26 @@ class StrategyBacktester:
             exit_price = None
             reason = None
 
-            if is_cta:
+            # 0. Binance Isolated Margin Liquidation check (maintenance margin 0.50% + 1.25% clearance fee + funding erosion)
+            pos_lev = float(position.get('leverage', self.leverage) or 1.0)
+            if self.is_futures and pos_lev > 1.0:
+                notional_en = position['entry_price_net'] * position['qty']
+                en_fee_est = notional_en * self.fee_pct
+                eff_margin = max(0.0, float(position.get('margin_usdt', 0.0)) + min(0.0, float(position.get('funding_usdt', 0.0))))
+                maint_and_liq = notional_en * 0.0175
+                max_loss_liq = max(0.0, eff_margin - en_fee_est - maint_and_liq)
+                if is_short:
+                    liq_px = position['entry_price_net'] + (max_loss_liq / max(position['qty'], 1e-12))
+                    if high_price >= liq_px and (liq_px <= prev_sl or prev_sl <= 0):
+                        exit_price, reason = max(liq_px, curr_bar['open']), "LIQUIDATION"
+                else:
+                    liq_px = position['entry_price_net'] - (max_loss_liq / max(position['qty'], 1e-12))
+                    if low_price <= liq_px and (liq_px >= prev_sl or prev_sl <= 0):
+                        exit_price, reason = min(liq_px, curr_bar['open']), "LIQUIDATION"
+
+            if exit_price is not None:
+                pass
+            elif is_cta:
                 chand_mult = float(getattr(cfg, 'CTA_CHANDELIER_ATR_MULT', 3.5) or 3.5)
                 cta_be_trig = float(getattr(cfg, 'CTA_BREAK_EVEN_TRIGGER_PCT', 3.2) or 0.0) / 100.0
                 stag_h = float(getattr(cfg, 'CTA_STAGNATION_HOURS', 20.0) or 0.0)
@@ -539,18 +574,29 @@ class StrategyBacktester:
                 fee_exit = trade_val_exit * self.fee_pct
                 total_fees = fee_entry + fee_exit
                 funding_usdt = float(position.get('funding_usdt', 0.0))
-
-                price_pnl_usdt = gross_price_pnl - total_fees
-                pnl_usdt = price_pnl_usdt + funding_usdt
                 margin_used = max(position.get('margin_usdt', trade_val_entry / max(self.leverage, 1.0)), 1e-9)
+
+                if self.is_futures and reason == "LIQUIDATION":
+                    eff_m = max(0.0, margin_used + min(0.0, funding_usdt))
+                    price_pnl_usdt = -eff_m
+                elif self.is_futures:
+                    eff_m = max(0.0, margin_used + min(0.0, funding_usdt))
+                    price_pnl_usdt = max(-eff_m, gross_price_pnl - total_fees)
+                else:
+                    price_pnl_usdt = gross_price_pnl - total_fees
+                pnl_usdt = price_pnl_usdt + funding_usdt
                 pnl_pct = (pnl_usdt / margin_used) * 100.0
 
                 self.capital += price_pnl_usdt  # funding_usdt was settled bar-by-bar onto self.capital
+                strat_name = 'cta_trend' if is_cta else ('climax_short' if is_short else 'capitulation_long')
 
                 self.trades.append({
                     'symbol': symbol,
                     'side': position.get('side', 'LONG'),
                     'kind': position.get('kind', 'scanner'),
+                    'strategy': strat_name,
+                    'leverage': round(float(position.get('leverage', self.leverage) or 1.0), 2),
+                    'margin_usdt': round(margin_used, 4),
                     'entry_time': position['entry_time'],
                     'exit_time': curr_time,
                     'entry_price': position['entry_price'],
@@ -697,7 +743,18 @@ class StrategyBacktester:
 
                         high_thresh = float(getattr(cfg, 'HIGH_SCORE_THRESHOLD', 85))
                         fund_ok = True if fund_ffill is None else (float(fund_ffill.iloc[i-1]) <= 0.05)
-                        if l_score >= self.min_score and fund_ok and (btc_bull_aligned is None or is_btc_bull or l_score >= high_thresh):
+                        block_bear_long = (
+                            self.is_futures
+                            and getattr(cfg, 'FUTURES_BLOCK_LONGS_IN_BEAR_BTC', True)
+                            and btc_bull_aligned is not None
+                            and (not is_btc_bull)
+                        )
+                        if (
+                            l_score >= self.min_score
+                            and fund_ok
+                            and (not block_bear_long)
+                            and (btc_bull_aligned is None or is_btc_bull or l_score >= high_thresh)
+                        ):
                             best_candidates.append((l_score, 'LONG', 'scanner', l_atr, l_tf))
 
                     # B. Futures Extreme Climax Short (regime-gated against BTC Bull uptrends)
@@ -813,18 +870,35 @@ class StrategyBacktester:
             is_short_entry = (entry_side == 'SHORT')
             entry_price_net = entry_market_price * (1 - self.slippage_pct if is_short_entry else 1 + self.slippage_pct)
 
-            margin_size = min(self.trade_size_usdt, self.capital * (0.92 if self.is_futures else 0.95))
-            notional_size = margin_size * self.leverage
-            if notional_size < 11.0 or margin_size < 5.0:
+            sl, tp, _, _ = compute_stops(cfg, entry_kind, entry_market_price, atr_val, side=entry_side)  # same as live
+            margin_cap = min(self.trade_size_usdt, self.capital * (0.92 if self.is_futures else 0.95))
+            notional_cap = margin_cap * self.leverage
+            if self.use_risk_sizing:
+                risk_pct = float(
+                    getattr(cfg, 'CTA_RISK_PER_TRADE_PCT', 3.5)
+                    if entry_kind == 'cta_trend'
+                    else getattr(cfg, 'MAX_RISK_PER_TRADE_PCT', 2.5)
+                )
+                sl_dist_pct = abs(entry_market_price - sl) / max(entry_market_price, 1e-9)
+                target_notional = (self.capital * (risk_pct / 100.0)) / max(sl_dist_pct, 1e-6)
+                notional_size = min(target_notional, notional_cap)
+                margin_size = notional_size / max(self.leverage, 1.0)
+            else:
+                margin_size = margin_cap
+                notional_size = notional_cap
+
+            min_notional = 5.25 if self.is_futures else 11.0
+            min_margin = (min_notional / max(self.leverage, 1.0)) if self.is_futures else 5.0
+            if notional_size < min_notional or margin_size < min_margin:
                 continue
 
             qty = notional_size / entry_price_net
-            sl, tp, _, _ = compute_stops(cfg, entry_kind, entry_market_price, atr_val, side=entry_side)  # same as live
 
             position = {
                 'symbol': symbol,
                 'side': entry_side,
                 'kind': entry_kind,
+                'leverage': self.leverage,
                 'atr': atr_val,
                 'margin_usdt': margin_size,
                 'funding_usdt': 0.0,
@@ -877,6 +951,9 @@ class StrategyBacktester:
                 'symbol': symbol,
                 'side': position.get('side', 'LONG'),
                 'kind': position.get('kind', 'scanner'),
+                'strategy': 'cta_trend' if position.get('kind') == 'cta_trend' else ('climax_short' if is_short_end else 'capitulation_long'),
+                'leverage': round(float(position.get('leverage', self.leverage) or 1.0), 2),
+                'margin_usdt': round(margin_used, 4),
                 'entry_time': position['entry_time'],
                 'exit_time': last_time,
                 'bars_held': len(df) - 1 - position['entry_idx'],
@@ -958,6 +1035,23 @@ class StrategyBacktester:
         sortino = (mean_ret / downside_dev * annual_factor) if downside_dev > 0 else 0.0
 
         bar_min = getattr(self, '_bar_minutes', 15)
+        liq_count = int((df_t['reason'] == 'LIQUIDATION').sum()) if 'reason' in df_t.columns else 0
+
+        strategy_breakdown = {}
+        if 'strategy' in df_t.columns:
+            for s_key, grp in df_t.groupby('strategy'):
+                gw = grp[grp['pnl_usdt'] > 0]
+                gl = grp[grp['pnl_usdt'] <= 0]
+                gp_s = float(gw['pnl_usdt'].sum()) if len(gw) > 0 else 0.0
+                gl_s = float(abs(gl['pnl_usdt'].sum())) if len(gl) > 0 else 0.0
+                strategy_breakdown[str(s_key)] = {
+                    'trades': int(len(grp)),
+                    'win_rate_pct': round(len(gw) / max(len(grp), 1) * 100.0, 2),
+                    'profit_factor': round(gp_s / gl_s, 2) if gl_s > 0 else float('inf'),
+                    'expectancy_pct': round(float(grp['pnl_pct'].mean()), 2),
+                    'net_profit_usdt': round(gp_s - gl_s, 2),
+                    'liquidations': int((grp['reason'] == 'LIQUIDATION').sum()) if 'reason' in grp.columns else 0,
+                }
 
         return {
             'initial_capital': self.initial_capital,
@@ -968,6 +1062,7 @@ class StrategyBacktester:
             'win_rate_pct': round(win_rate, 2),
             'win_count': win_count,
             'loss_count': loss_count,
+            'liquidations': liq_count,
             'profit_factor': round(profit_factor, 2),
             'max_drawdown_pct': round(max_drawdown, 2),
             'sharpe_ratio': round(sharpe, 2),
@@ -979,14 +1074,16 @@ class StrategyBacktester:
             'avg_bars_held': round(df_t['bars_held'].mean(), 1),
             'avg_hold_minutes': round(df_t['bars_held'].mean() * bar_min, 1),
             'bar_minutes': bar_min,
+            'strategy_breakdown': strategy_breakdown,
         }
 
 
 def random_baseline(symbol: str, df: pd.DataFrame, actual_trades: list, n_runs: int,
                     capital: float, trade_size: float, min_score: float = None, seed: int = 42,
-                    interval: str = '15m') -> dict:
-    """Run `n_runs` backtests with RANDOM entries (same exits, fees, slippage), calibrated to take about as
-    many trades as the real strategy did. Tells you whether the signal beats coin-flip entries."""
+                    interval: str = '15m', market: str = None, leverage: float = None,
+                    enable_cta_trend: bool = None, funding_series: pd.Series = None) -> dict:
+    """Run `n_runs` backtests with RANDOM entries (same exits, fees, slippage, leverage, and funding), calibrated to
+    take about as many trades as the real strategy did. Tells you whether the signal beats coin-flip entries."""
     n_actual = len(actual_trades)
     if n_actual == 0:
         return {}
@@ -996,8 +1093,14 @@ def random_baseline(symbol: str, df: pd.DataFrame, actual_trades: list, n_runs: 
 
     nets, exps, counts = [], [], []
     for k in range(n_runs):
-        bt = StrategyBacktester(initial_capital=capital, trade_size_usdt=trade_size, min_score=min_score)
-        m = bt.run(symbol, df, entry_mode='random', random_prob=prob, seed=seed + k, interval=interval)
+        bt = StrategyBacktester(
+            initial_capital=capital, trade_size_usdt=trade_size, min_score=min_score,
+            market=market, leverage=leverage, enable_cta_trend=enable_cta_trend,
+        )
+        m = bt.run(
+            symbol, df, entry_mode='random', random_prob=prob, seed=seed + k,
+            interval=interval, funding_series=funding_series,
+        )
         if 'error' in m:
             continue
         nets.append(m['net_return_pct'])
@@ -1036,7 +1139,7 @@ def print_report(symbol: str, metrics: dict):
     print(f" Initial Capital : ${metrics['initial_capital']:,.2f}")
     print(f" Final Capital   : ${metrics['final_capital']:,.2f}")
     print(f" Net Profit      : ${metrics['net_profit_usdt']:+,.2f} ({metrics['net_return_pct']:+.2f}%)")
-    print(f" Total Trades    : {metrics['total_trades']} (Wins: {metrics['win_count']}, Losses: {metrics['loss_count']})")
+    print(f" Total Trades    : {metrics['total_trades']} (Wins: {metrics['win_count']}, Losses: {metrics['loss_count']}, Liquidations: {metrics.get('liquidations', 0)})")
     print(f" Win Rate        : {metrics['win_rate_pct']:.2f}%")
     print(f" Profit Factor   : {metrics['profit_factor']:.2f}")
     print(f" Max Drawdown    : {metrics['max_drawdown_pct']:.2f}%")
@@ -1045,6 +1148,10 @@ def print_report(symbol: str, metrics: dict):
     print(f" Avg Win / Loss  : {metrics['avg_win_pct']:+.2f}% / -{metrics['avg_loss_pct']:.2f}%")
     print(f" Payoff Ratio    : {metrics['payoff_ratio']:.2f}")
     print(f" Trade Expectancy: {metrics['expectancy_pct']:+.2f}% per trade (net of fees and slippage)")
+    if metrics.get('strategy_breakdown'):
+        print(" Per-Strategy Breakdown:")
+        for sk, sv in metrics['strategy_breakdown'].items():
+            print(f"   - {sk:<18}: {sv['trades']:>3} trades | WR {sv['win_rate_pct']:>5.1f}% | PF {sv['profit_factor']:>5.2f} | Net ${sv['net_profit_usdt']:+7.2f}")
     bar_min = metrics.get('bar_minutes', 15)
     hold_mins = metrics['avg_bars_held'] * bar_min
     if hold_mins >= 60:
@@ -1085,7 +1192,8 @@ def main():
     parser.add_argument("--seed", type=int, default=42, help="Random seed for the baseline")
     parser.add_argument("--market", choices=['spot', 'futures'], default=None, help="Market mode: 'spot' or 'futures'")
     parser.add_argument("--leverage", type=float, default=None, help="Futures leverage (default: FUTURES_LEVERAGE)")
-    parser.add_argument("--cta_trend", action='store_true', help="Enable 4h Multi-Speed CTA Trend Rider alongside Capitulation")
+    parser.add_argument("--cta_trend", action='store_true', help="Force-enable 4h Multi-Speed CTA Trend Rider")
+    parser.add_argument("--no_cta_trend", action='store_true', help="Force-disable 4h Multi-Speed CTA Trend Rider")
     parser.add_argument("--refresh", action='store_true', help="Re-download data even if cached")
     args = parser.parse_args()
 
@@ -1101,10 +1209,11 @@ def main():
                     btc_df = fetch_historical_candles('BTCUSDT', interval=args.interval, days=args.days, refresh=False)
                 except Exception:
                     btc_df = None
+        cta_override = False if args.no_cta_trend else (True if args.cta_trend else None)
         tester = StrategyBacktester(
             initial_capital=args.capital, trade_size_usdt=args.trade_size,
             min_score=args.min_score, market=args.market, leverage=args.leverage,
-            enable_cta_trend=args.cta_trend if args.cta_trend else None,
+            enable_cta_trend=cta_override,
         )
         fund_s = fetch_historical_funding(args.symbol, days=args.days, refresh=args.refresh) if tester.is_futures else None
         print_config()
@@ -1115,7 +1224,8 @@ def main():
         if args.baseline > 0 and 'error' not in metrics:
             base = random_baseline(args.symbol, df, tester.trades, args.baseline,
                                    args.capital, args.trade_size, args.min_score, args.seed,
-                                   interval=args.interval)
+                                   interval=args.interval, market=args.market, leverage=args.leverage,
+                                   enable_cta_trend=cta_override, funding_series=fund_s)
             print_baseline(metrics, base)
     except Exception as e:
         print(f"[ERROR] Backtest failed: {e}")

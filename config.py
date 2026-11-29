@@ -200,6 +200,7 @@ SNIPE_BLACKLIST = [
 # --- 7. Portfolio Risk & Circuit Breaker Limits ---
 MAX_DAILY_LOSS = float(os.getenv('MAX_DAILY_LOSS', '6'))
 MAX_TOTAL_DRAWDOWN_PCT = float(os.getenv('MAX_TOTAL_DRAWDOWN_PCT', '12.0'))  # Multi-day kill-switch: halt if equity drops 12% below peak balance
+MAX_TOTAL_OPEN_RISK_PCT = float(os.getenv('MAX_TOTAL_OPEN_RISK_PCT', '6.0'))   # Aggregate stop-loss risk cap across all open slots (<= MAX_DAILY_LOSS)
 MAX_OPEN_TRADES = int(os.getenv('MAX_OPEN_TRADES', '1'))
 MAX_CONSECUTIVE_LOSSES = 2
 CONSECUTIVE_LOSS_COOLDOWN_SEC = 1800

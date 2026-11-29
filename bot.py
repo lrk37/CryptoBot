@@ -643,10 +643,28 @@ class ScannerEngine:
                         )
                     else:
                         self._record_or_rollback_oco(symbol, target_pos, oco, target_pos.stop_loss, tag="OCO ENTRY")
+                        if oco is None and self._is_futures():
+                            self._alert_throttled(
+                                f"fut_no_stop:{symbol}",
+                                f"🚨 CRITICAL: {symbol} open Futures position has NO confirmed exchange-side STOP_MARKET! "
+                                f"Client-side 30s monitor + automatic stop re-sync active.",
+                            )
+                        elif isinstance(oco, dict) and oco.get('partial_protection'):
+                            self._alert_throttled(
+                                f"fut_partial_stop:{symbol}",
+                                f"⚠️ {symbol}: Exchange STOP_MARKET is active, but TAKE_PROFIT leg was rejected; "
+                                f"local monitor managing Take-Profit.",
+                            )
                 except Exception as e:
                     target_pos.details['oco_needs_sync'] = True
                     self.risk_mgr.persist_positions()
                     log.warning(f"[OCO EXCEPTION] Could not place OCO: {e}")
+                    if self._is_futures():
+                        self._alert_throttled(
+                            f"fut_no_stop_exc:{symbol}",
+                            f"🚨 CRITICAL: {symbol} open Futures position failed placing exchange STOP_MARKET ({e}); "
+                            f"client-side monitor + re-sync active.",
+                        )
 
             # Save chart snapshot on entry (fetch 100 bars so 50-bar chart has warmed-up indicators)
             try:
@@ -726,7 +744,7 @@ class ScannerEngine:
         else:
             usable_bal = bal * avail_cap_pct
             usdt_amount = min(usable_bal, max_usdt)
-        min_notional = getattr(cfg, 'MIN_NOTIONAL_USDT', 11.0)
+        min_notional = 5.25 if is_fut else float(getattr(cfg, 'MIN_NOTIONAL_USDT', 11.0) or 11.0)
         min_margin = (min_notional / lev) if is_fut else min_notional
 
         if getattr(cfg, 'USE_RISK_BASED_SIZING', False) and price > 0 and usdt_amount >= min_margin:
@@ -748,7 +766,25 @@ class ScannerEngine:
             if sl_dist_pct > 0 and risk_pct > 0:
                 equity_ref = total_equity if max_usdt <= 0 else usdt_amount
                 risk_budget_usdt = equity_ref * (risk_pct / 100.0)
+                max_tot_risk_pct = float(getattr(cfg, 'MAX_TOTAL_OPEN_RISK_PCT', 6.0) or 0.0)
+                open_risk_usdt = self._compute_open_stop_risk_usdt()
+                if max_tot_risk_pct > 0 and total_equity > 0 and self.risk_mgr.open_count() > 0:
+                    max_tot_risk_usdt = total_equity * (max_tot_risk_pct / 100.0)
+                    rem_risk_usdt = max_tot_risk_usdt - open_risk_usdt
+                    if rem_risk_usdt <= 0.05:
+                        log.info(
+                            f"[RISK CAP] Skipping {symbol}: open stop-risk ${open_risk_usdt:.2f} "
+                            f"already reached {max_tot_risk_pct:.1f}% portfolio cap (${max_tot_risk_usdt:.2f})"
+                        )
+                        return False
+                    risk_budget_usdt = min(risk_budget_usdt, rem_risk_usdt)
                 risk_sized_usdt = risk_budget_usdt / (sl_dist_pct / 100.0)
+                if max_tot_risk_pct > 0 and self.risk_mgr.open_count() > 0 and risk_sized_usdt < min_margin:
+                    log.info(
+                        f"[RISK CAP] Skipping {symbol}: remaining risk budget fits ${risk_sized_usdt:.2f} margin "
+                        f"(< min margin ${min_margin:.2f}) while {self.risk_mgr.open_count()} slot(s) at risk"
+                    )
+                    return False
                 usdt_amount = max(min_margin, min(usdt_amount, risk_sized_usdt))
 
         if hasattr(self.exchange, 'is_affordable_entry_notional'):
@@ -1134,6 +1170,23 @@ class ScannerEngine:
             if pos and (pos.details or {}).get('oco_order_list_id') is not None:
                 self._check_position_oco_status(symbol, pos)
 
+    def _compute_open_stop_risk_usdt(self) -> float:
+        """Sum active stop-loss dollar risk across open positions (0.0 once a position's SL is at/past Break-Even)."""
+        tot_risk = 0.0
+        for s in self.risk_mgr.all_position_symbols():
+            p = self.risk_mgr.get_position(s)
+            if not p or p.entry_price <= 0 or p.quantity <= 0:
+                continue
+            if getattr(p, 'is_short', False):
+                if p.stop_loss <= p.entry_price:
+                    continue
+                tot_risk += (p.stop_loss - p.entry_price) * p.quantity
+            else:
+                if p.stop_loss >= p.entry_price:
+                    continue
+                tot_risk += (p.entry_price - p.stop_loss) * p.quantity
+        return max(0.0, tot_risk)
+
     def _should_defer_exit_to_active_oco(self, symbol: str, pos, curr_price: float, action: str, prev_sl: float) -> bool:
         """Return True on the FIRST monitor tick when `action` is an SL/TP hit already covered by
         a synced active exchange OCO within its execution band, avoiding cancel/market-sell races
@@ -1146,6 +1199,8 @@ class ScannerEngine:
         details = pos.details
         oco_id = details.get('oco_order_list_id')
         if oco_id is None or details.get('oco_needs_sync'):
+            return False
+        if action == "TAKE_PROFIT" and str(oco_id).upper().endswith(':NONE'):
             return False
 
         is_short_pos = bool(getattr(pos, 'is_short', False))

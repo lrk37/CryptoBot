@@ -1,6 +1,6 @@
-# CryptoBot — Automated Binance Spot Capitulation & Mean-Reversion Engine
+# CryptoBot — Dual-Market Binance Spot & USDⓈ-M Futures Automated Trading Engine
 
-An automated, non-custodial **Binance Spot** trading bot written in Python. Instead of chasing overextended green breakout candles at the top of a move, **CryptoBot** scans the top 50 most liquid USDT pairs every 5 minutes using a **Smart Dual-Timeframe (`15m` + `1h`) Capitulation Engine** to buy extreme panic flushes (`RSI <= 20–25`, below Lower Bollinger Band `BB(20, 2.0)`, stretched below `EMA21` on climactic volume) and lock in the mean-reversion rebound using a **Dynamic 3-Stage Exit Engine**.
+An automated, non-custodial **Binance Spot (`1x`) & USDⓈ-M Perpetual Futures (`3x` / `5x` Isolated)** trading engine written in Python. **CryptoBot** combines two complementary systematic engines—a **4h Multi-Speed CTA Trend Rider** (20-day Donchian breakouts/breakdowns with 3-speed ATR-normalized EWMA forecasts, `+3.2%` Break-Even lock, `20h` Stagnation Early Cut, and `3.5x ATR` Chandelier trailing stops) and a **Smart Dual-Timeframe (`15m` + `1h`) Mean-Reversion Sniper**—selectable via a single `.env` toggle (`TRADING_MARKET=spot` or `TRADING_MARKET=futures`).
 
 ---
 
@@ -68,12 +68,18 @@ Instead of using a tight `-1.5%` stop-loss that gets hunted by normal crypto wic
 - **Consecutive Loss Pause:** Pauses scanning for `30 minutes` after `2` consecutive net losses (aggregating partial fills per logical trade).
 - **Latching Daily & Peak-Equity Circuit Breakers:** Latches and persists a full-day halt in `loss_state.json` if daily portfolio drawdown reaches `6%` (`MAX_DAILY_LOSS = 6`) or peak drawdown reaches `12%` (`MAX_TOTAL_DRAWDOWN_PCT = 12.0`), automatically adapting daily baselines upward on capital deposits (use `python bot.py --reset-breaker` after manual withdrawals).
 
-### E. Optional Separate USDⓈ-M Perpetual Futures Mode (`TRADING_MARKET=futures`)
-Keep `TRADING_MARKET=spot` (the default) for `1x` Spot trading, or set `TRADING_MARKET=futures` in `.env` to run on **Binance USDⓈ-M Perpetual Futures** using completely separate state files (`positions_futures.json`, `trade_log_futures.json`, `loss_state_futures.json`, `scanner_state_futures.json`, `bot_futures.log`):
-- **Two-Sided Mean-Reversion (`FUTURES_DIRECTION=both`, or `long_only` / `short_only`):**
-  - **`LONG` Side:** Proven Dual-Timeframe Capitulation bounce (`87.1%` 90d WR, `PF = 3.68` with Futures fees).
-  - **`SHORT` Side (`Extreme Climax Short`):** Shorts extreme parabolic blow-offs (`Close >= Upper BB`, `RSI >= 83`, stretched `+3.8%`/`+4.8%` above `EMA21`, `Vol >= 2.2x`) strictly on ultra-liquid `>= $50M/day` majors (`FUTURES_SHORT_MIN_VOLUME_USDT = 50000000`), blocking runaway squeezes (`24h > +14%` or negative funding `< -0.03%`) with a tighter `<= 3.5%` stop-loss (`82.7%` 90d WR, `PF = 2.42`).
-- **Hard Isolation & Exchange Bracket Safety:** Enforces `ISOLATED` margin (`FUTURES_LEVERAGE=2` default), `GTX` post-only entries, `reduceOnly=True` market exits, and exchange-native `MARK_PRICE` `STOP_MARKET` + `TAKE_PROFIT_MARKET` brackets.
+### E. Separate USDⓈ-M Perpetual Futures Mode (`TRADING_MARKET=futures`) & 4h CTA Trend Engine
+Keep `TRADING_MARKET=spot` (the default) for `1x` Spot trading, or set `TRADING_MARKET=futures` in `.env` to run on **Binance USDⓈ-M Perpetual Futures** using isolated state files (`positions_futures.json`, `trade_log_futures.json`, `loss_state_futures.json`, `scanner_state_futures.json`):
+- **Engine 1 — `4h` Multi-Speed CTA Trend Rider (`ENABLE_CTA_TREND_ENGINE=True`):**
+  - Combines 3-speed ATR-normalized EWMA forecasts (`12/48`, `24/96`, `48/192` on closed `4h` candles) with `20-day` Donchian breakouts (`LONG` on Spot & Futures in `BULLISH` BTC) and `20-day` Donchian breakdowns (`SHORT` on Futures in `BEARISH` BTC, gated by a `4h EMA180` 30-day macro BTC regime filter).
+  - Protected by `+3.2%` Break-Even profit lock, `20-hour` Stagnation Early Cut (`-1.5%` scratch if peak MFE `< 1.8%`), and a ratcheting `3.5x ATR` Chandelier stop.
+- **Engine 2 — Regime-Gated Mean-Reversion (`FUTURES_DIRECTION=both`):**
+  - **`LONG` Side:** Bull-regime Dual-Timeframe Capitulation dip-buyer (`FUTURES_BLOCK_LONGS_IN_BEAR_BTC=True` blocks counter-trend knife-catches on Futures when BTC is Bearish).
+  - **`SHORT` Side (`Extreme Climax Short`):** Fades parabolic blow-offs (`Close >= Upper BB`, `RSI >= 83`, `Vol >= 2.2x`) on `>= $50M/day` liquid majors (`FUTURES_BLOCK_SHORTS_IN_BULL_BTC=True` blocks counter-trend shorts in Bullish BTC).
+- **Dynamic `3x` / `5x` `[A+]` Conviction Sizing & Aggregate Risk Cap:**
+  - Standard setups run at **`3x` Isolated** (`FUTURES_LEVERAGE=3`); verified `[A+]` high-conviction alignments (`|Forecast| >= 1.6`, `ADX >= 25`, `Vol >= 1.5x` or `RSI <= 20`, `Vol >= 2.2x`) scale up to **`5x` Isolated** (`ENABLE_CONVICTION_SIZING=True`), while `MAX_TOTAL_OPEN_RISK_PCT=6.0%` caps total simultaneous stop-loss risk across all open slots at `<= 6.0%` of equity.
+- **Fail-Closed One-Way Mode & Server-Side Stop Preservation:**
+  - Refuses to start Futures trading unless Binance **One-Way Mode (`dualSidePosition=False`)** is verified, places `MARK_PRICE` `STOP_MARKET` + `TAKE_PROFIT_MARKET` conditional brackets via `/fapi/v1/algoOrder`, and **preserves a live `STOP_MARKET` (`ALGO:sl:NONE`)** even if the `TAKE_PROFIT_MARKET` leg is rejected.
 
 ---
 
@@ -106,16 +112,16 @@ Simulating the live Dual-Timeframe mode (`--interval 15m`: `1h` signals on `BTC`
 | `bot.py` | Main daemon entry point (`ScannerEngine`: candle-aligned 5-minute market scan thread with stale-signal guard + 30-second position monitor thread, startup exit/OCO reconciliation before stale cleanup, persisted cooldowns, rotating logs, and deduplicated/throttled critical alerts). |
 | `scanner.py` | Dual-Timeframe (`15m` + `1h`) market scanner with `500`-candle EMA200 warmup, closed-candle BTC `1h EMA200` regime filter (fail-closed), spread filter (`<= 0.25%`), and Capitulation scoring engine. |
 | `risk_manager.py` | Position tracking (`positions.json`), partial-fill reconciliation, `applied_fill_ids` deduplication in `loss_state.json`, safe startup cleanup (never drops pending exits or OCO-protected remainders), ATR stop/TP computation, Break-Even lock, Trailing Stop, `EMA21` exit, and UTC circuit breakers. |
-| `exchange.py` | Binance Spot API connector (`python-binance`). Uses idempotent `newClientOrderId` order reconciliation (`NEW`/`PENDING_NEW`/`PARTIALLY_FILLED`/timeout recovery with remainder cancellation), `orderListId`-scoped OCO inspection, stop-limit slippage buffer (`0.8%` below stop trigger), `-1021` auto time-resync, fallback portfolio pricing, and live public market data for scanning on Testnet (`USE_TESTNET=True`). |
-| `config.py` | Central configuration file for strategy modes, timeframes, risk limits, and indicator parameters (defaults safely to `USE_TESTNET=True`). |
-| `notifier.py` | Telegram `MarkdownV2` notifications (includes DST-aware `Europe/Belgrade` `Opened`/`Closed` execution timestamps, `[15m]`/`[1h]` timeframe tag, estimated hold window, `%` and `USDT` P&L, and duration). |
+| `exchange.py` | Dual-market connector (`BinanceConnector` for Spot, `BinanceFuturesConnector` for USDⓈ-M Perpetual Futures on `python-binance==1.0.37`). Includes fail-closed One-Way Mode verification, `/fapi/v1/algoOrder` conditional brackets with Stop-Loss preservation on partial rejection, `MARK_PRICE` polling, idempotent `newClientOrderId` recovery, `reduceOnly` closes, and realized `FUNDING_FEE` accounting. |
+| `config.py` | Central configuration for Spot/Futures modes, `4h` CTA Trend & Dual-TF parameters, `3x`/`5x` `[A+]` conviction sizing, `MAX_TOTAL_OPEN_RISK_PCT` cap, and circuit breakers (defaults safely to `USE_TESTNET=True`). |
+| `notifier.py` | Telegram `MarkdownV2` notifications (includes DST-aware `Europe/Belgrade` `Opened`/`Closed` execution timestamps, `[15m]`/`[1h]`/`[4h]` timeframe & leverage tags, `%` and `USDT` P&L including funding, and critical stop alerts). |
 | `chart_logger.py` | Automatically saves dark-themed PNG candlestick/indicator charts (`Price`, `EMA9/21/50`, `Lower BB(20,2)`, `RSI`, `MACD`, `Entry/Exit/SL/TP`) to `charts/`. |
-| `scan_logger.py` | Logs top scan candidates and tracks empirical 1h/4h forward returns in `scan_history.jsonl` (bounded to the latest 1,000 entries, updated after trade decisions). |
-| `check_perms.py` | Diagnostic CLI tool to verify Binance API keys, server time sync, Spot trading permissions, and account balances. |
-| `backtest.py` | Single-symbol and multi-symbol quantitative backtester with optional closed-candle BTC `1h EMA200` regime gating and Monte Carlo random-entry baseline comparison. |
-| `validate.py` | Out-of-sample validation suite (`walk_forward`, `basket` with cross-pair BTC `1h EMA200` regime filtering and Mark-to-Market portfolio drawdown including exit-candle lows/MAE, `monte_carlo`, `slippage`). |
+| `scan_logger.py` | Logs top scan candidates and tracks side-aware (`LONG`/`SHORT`) empirical 1h/4h forward returns in `scan_history.jsonl`. |
+| `check_perms.py` | Diagnostic CLI tool to verify Binance API keys, server time sync, trading permissions, and account balances. |
+| `backtest.py` | Spot & USDⓈ-M Futures quantitative backtester with `4h` CTA Trend + Capitulation + Climax Short engines, `1h`/`4h`/`8h` historical funding settlement, Isolated Margin liquidation/maintenance-margin simulation, and per-strategy metrics breakdown. |
+| `validate.py` | Out-of-sample validation suite (`walkforward`, `basket`, `montecarlo`, `slippage`) with leveraged Mark-to-Market portfolio drawdown (`Margin + Leveraged Unrealized PnL`) and full Futures/funding parity. |
 | `experiment.py` | Gate 0 accounting & no-lookahead verification harness + Stage A strategy family comparison suite. |
-| `tests/test_patches.py` | 74 automated unit tests (run via `.github/workflows/ci.yml` on push/PR) covering fail-closed disk persistence for orders, positions, OCO IDs (cancelling/reconciling unpersisted OCOs, auto re-sync on vanished OCOs), full/partial sell finalization (`applied_fill_ids` deduplication across `loss_state.json` and `trade_log.json`), OCO cancel `-2011` fill-race reconciliation, active-OCO execution band deferral, OCO exit chart generation, dynamic sub-cent chart formatting, startup reconciliation before stale cleanup, stop-limit OCO buffer, `-1021` clock re-sync, fallback portfolio valuation, bounded `market_sell`, persisted SL cooldowns, single daily breaker alerts, stale-signal rejection, BTC `1h EMA200` backtest gating, DST timestamps, and MTM drawdown invariants. |
+| `tests/test_patches.py` | 93 automated unit & crash-recovery tests (run via `.github/workflows/ci.yml` on push/PR) covering Spot & USDⓈ-M Futures execution, fail-closed One-Way Mode, `STOP_MARKET` preservation on TP rejection, `MAX_TOTAL_OPEN_RISK_PCT` cap, `4h` CTA Chandelier & `20h` stagnation exits, leveraged MTM portfolio drawdown, Isolated liquidation accounting, and `1h`/`4h`/`8h` funding schedules. |
 | `deploy/` | `vps_setup.sh` (automated Ubuntu 22.04/24.04 installer) and `cryptobot.service` (`systemd` 24/7 background daemon config). |
 
 ---

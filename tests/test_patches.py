@@ -3453,6 +3453,144 @@ class TestHardeningRegressionSuite(InTempDir):
         self.assertTrue(fconn_ap.ensure_symbol_setup("SOLUSDT", leverage=5))
         self.assertEqual(lev_set, [("SOLUSDT", 3), ("SOLUSDT", 5)])
 
+    def test_review_hardening_oneway_failclosed_sl_preservation_risk_cap_mtm_and_liquidation(self):
+        import exchange as ex_mod
+        from binance.exceptions import BinanceAPIException
+        from scanner import ScanResult
+        from backtest import StrategyBacktester
+        from validate import simulate_portfolio
+
+        # 1A. Hedge Mode (`dualSidePosition=True`) MUST fail closed on startup!
+        bot, fc, _, _, nt, _, cfg = self._live_stack(
+            TRADING_MARKET="futures",
+            FUTURES_LEVERAGE=3,
+            MAX_OPEN_TRADES=2,
+            MAX_TRADE_USDT=0.0,
+            USE_RISK_BASED_SIZING=True,
+            CTA_APLUS_RISK_PCT=4.8,
+            MAX_TOTAL_OPEN_RISK_PCT=6.0,
+        )
+        fc.futures_time = lambda: {"serverTime": int(time.time() * 1000)}
+        fc.futures_get_position_mode = lambda: {"dualSidePosition": True}
+        with unittest.mock.patch.object(ex_mod, "Client", return_value=fc):
+            with self.assertRaises(RuntimeError):
+                ex_mod.create_connector(cfg)
+
+        # 1B. STOP_MARKET is preserved (`ALGO:sl:NONE`) when TAKE_PROFIT_MARKET is rejected!
+        fc.futures_get_position_mode = lambda: {"dualSidePosition": False}
+        algo_db = {"next": 700, "rows": {}, "cancels": 0}
+        def _fapi_partial(method, path, signed=False, **kw):
+            data = kw.get("data") or {}
+            if method == "post" and path == "algoOrder":
+                if data.get("type") == "TAKE_PROFIT_MARKET":
+                    err = BinanceAPIException.__new__(BinanceAPIException)
+                    err.code = -2021
+                    err.status_code = 400
+                    err.message = "Order would immediately trigger."
+                    raise err
+                algo_db["next"] += 1
+                aid = algo_db["next"]
+                rec = {"algoId": aid, "orderType": "STOP_MARKET", "algoStatus": "NEW", "triggerPrice": data.get("triggerPrice")}
+                algo_db["rows"][aid] = rec
+                return rec
+            if method == "get" and path == "algoOrder":
+                return algo_db["rows"].get(int(data["algoId"]))
+            if method == "delete" and path == "algoOpenOrders":
+                algo_db["cancels"] += 1
+                return {"code": 200}
+            raise RuntimeError(f"Unexpected {method} {path}")
+
+        fc._request_futures_api = _fapi_partial
+        with unittest.mock.patch.object(ex_mod, "Client", return_value=fc):
+            fconn = ex_mod.create_connector(cfg)
+        partial_br = fconn.create_oco_sell("SOLUSDT", 1.0, 105.0, 95.0, side="LONG")
+        self.assertIsNotNone(partial_br)
+        self.assertEqual(partial_br["orderListId"], "ALGO:701:NONE")
+        self.assertTrue(partial_br.get("partial_protection"))
+        self.assertEqual(algo_db["cancels"], 0)  # Working STOP_MARKET was NOT canceled!
+        self.assertEqual(fconn.get_oco_fill("SOLUSDT", "ALGO:701:NONE")["status"], "OPEN")
+
+        # 1C. `validate.simulate_portfolio` leveraged Mark-to-Market drawdown ($100 margin @ 3x, -5% bar_low = $85 -> 1.5% DD on $1000!)
+        idx_m = pd.date_range("2026-11-01", periods=4, freq="1h", tz="UTC")
+        df_m = pd.DataFrame({
+            "open": [100.0, 100.0, 100.0, 102.0],
+            "high": [101.0, 101.0, 103.0, 103.0],
+            "low":  [100.0,  95.0, 100.0, 101.0],
+            "close":[100.0,  98.0, 102.0, 102.0],
+        }, index=idx_m)
+        tr_m = [{
+            "symbol": "SOLUSDT", "side": "LONG", "leverage": 3.0,
+            "entry_time": idx_m[0], "exit_time": idx_m[2],
+            "entry_price": 100.0, "exit_price": 102.0,
+            "pnl_usdt": 6.0, "mae_pct": -5.0, "score": 88.0,
+        }]
+        port_3x = simulate_portfolio(tr_m, initial_capital=1000.0, trade_size_usdt=100.0, max_positions=2, symbol_dfs={"SOLUSDT": df_m}, leverage=3.0)
+        self.assertAlmostEqual(port_3x["max_drawdown_pct"], 1.50, places=2)  # $15 unrealized loss on $1000 = 1.50% (NOT 0.50%!)
+
+        # 2. `StrategyBacktester` Isolated Margin Liquidation + 1h/4h/8h dynamic funding schedules
+        idx_lq = pd.date_range("2026-10-01", periods=120, freq="1h", tz="UTC")
+        closes_lq = np.full(120, 100.0)
+        vols_lq = np.full(120, 100.0)
+        # Bar 80 closed: extreme capitulation dip to $92 -> enters LONG at bar 81 open ($92.0) at 10x leverage!
+        closes_lq[80] = 92.0
+        vols_lq[80] = 500.0
+        lows_lq = closes_lq - 0.5
+        # Bar 82 crashes -15% down to $75.0 -> breaches 10x Isolated liquidation (~$84.3) BEFORE wide SL if SL was wider, or test 1h funding!
+        lows_lq[82] = 75.0
+        df_lq = pd.DataFrame({
+            "open": closes_lq, "high": closes_lq + 0.5, "low": lows_lq,
+            "close": closes_lq, "volume": vols_lq,
+        }, index=idx_lq)
+        fund_1h = pd.Series(0.0002, index=pd.date_range("2026-10-01", periods=120, freq="1h", tz="UTC"))
+        with unittest.mock.patch("backtest.compute_stops", return_value=(70.0, 120.0, False, 0.0)):
+            bt_lq = StrategyBacktester(initial_capital=100.0, trade_size_usdt=50.0, market="futures", leverage=10.0, enable_cta_trend=False, use_risk_sizing=False)
+            m_lq = bt_lq.run("SOLUSDT", df_lq, interval="1h", funding_series=fund_1h)
+        self.assertGreaterEqual(m_lq.get("liquidations", 0), 1)
+        self.assertIn("strategy_breakdown", m_lq)
+        self.assertAlmostEqual(bt_lq.capital, 100.0 + sum(t["pnl_usdt"] for t in bt_lq.trades), places=2)
+
+        # 3. `MAX_TOTAL_OPEN_RISK_PCT = 6.0%` caps Slot 2 risk when Slot 1 already holds 4.8% A+ open risk!
+        from risk_manager import RiskManager
+        rm_cap = RiskManager(cfg)
+        fc.futures_account = lambda: {
+            "canTrade": True, "totalWalletBalance": "60.0", "totalMarginBalance": "60.0", "availableBalance": "35.0",
+            "assets": [{"asset": "USDT", "walletBalance": "60.0", "marginBalance": "60.0", "availableBalance": "35.0"}],
+        }
+        fc.futures_exchange_info = lambda: {
+            "symbols": [{
+                "symbol": "ADAUSDT", "quoteAsset": "USDT", "contractType": "PERPETUAL", "status": "TRADING",
+                "filters": [
+                    {"filterType": "LOT_SIZE", "minQty": "1", "stepSize": "1"},
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.0001"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "5.0"},
+                ],
+            }]
+        }
+        with unittest.mock.patch.object(ex_mod, "Client", return_value=fc):
+            fconn_cap = ex_mod.create_connector(cfg)
+        rm_cap.set_exchange(fconn_cap)
+        eng_cap = bot.ScannerEngine(fconn_cap, rm_cap, nt)
+        # Slot 1 open at $100 with SL=$91 (qty=0.32 -> $2.88 open risk = 4.8% of $60!)
+        rm_cap.open_position("SOLUSDT", 100.0, 0.32, kind="cta_trend", atr_value=2.5, details={"atr": 2.5})
+        rm_cap.get_position("SOLUSDT").stop_loss = 91.0
+        sent_notional = []
+        fconn_cap.open_futures_position = lambda sym, side="LONG", notional_usdt=0.0, **kw: (
+            sent_notional.append(notional_usdt) or {
+                "symbol": sym, "orderId": 99, "status": "FILLED", "executedQty": "20", "avgPrice": "1.0",
+                "cumQuote": str(notional_usdt), "updateTime": int(time.time() * 1000),
+            }
+        )
+        fconn_cap.create_oco_sell = lambda *a, **k: {"orderListId": "ALGO:1:2"}
+        sig_ap2 = ScanResult(
+            symbol="ADAUSDT", score=91.0, raw_score=91.0, pump_penalty=0.0, reason="CTA 4h [A+]",
+            close_price=1.0, rsi=62.0, volume_ratio=2.0, pct_change_24h=4.0, atr=0.025,
+            breakout_atr_ratio=2.0, bid_ask_ratio=1.2, last_closed_time=int(time.time()) - 10,
+            candidate_type="cta_trend", timeframe="4h", side="LONG", is_aplus=True,
+        )
+        self.assertTrue(eng_cap._execute_entry(sig_ap2))
+        # Remaining risk budget = $3.60 (6% of $60) - $2.88 = $0.72! With SL=0.9125 (8.75% stop), notional = $0.72 / 0.0875 = ~$8.23 (NOT uncapped $32.91!)
+        self.assertLessEqual(sent_notional[-1], 9.0)
+
 
 if __name__ == "__main__":
     unittest.main()

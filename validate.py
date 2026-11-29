@@ -85,6 +85,14 @@ def _save(name: str, data: dict):
     print(f'[+] Results saved → {fp}')
 
 
+def _cta_override(args):
+    if getattr(args, 'no_cta_trend', False):
+        return False
+    if getattr(args, 'cta_trend', False):
+        return True
+    return None
+
+
 def _elapsed(start: float) -> str:
     """Format elapsed time."""
     dt = _time.time() - start
@@ -125,6 +133,12 @@ def run_walk_forward(args):
             except Exception:
                 btc_df = None
 
+    mkt_mode = getattr(args, 'market', None)
+    lev_val  = getattr(args, 'leverage', None)
+    cta_ov   = _cta_override(args)
+    probe_bt = StrategyBacktester(market=mkt_mode, leverage=lev_val, enable_cta_trend=cta_ov)
+    fund_s   = fetch_historical_funding(sym, days=days, refresh=refresh) if probe_bt.is_futures else None
+
     bpd       = _bpd(interval)
     test_bars = test_d * bpd
     warmup    = 800 if (interval == '15m' and len(df) >= 800 + test_bars) else 200  # 200h warmup for 1h EMA200
@@ -138,9 +152,10 @@ def run_walk_forward(args):
         window = df.iloc[idx - warmup : idx + test_bars].copy()
 
         bt = StrategyBacktester(
-            initial_capital=cap, trade_size_usdt=tsize, min_score=mscore
+            initial_capital=cap, trade_size_usdt=tsize, min_score=mscore,
+            market=mkt_mode, leverage=lev_val, enable_cta_trend=cta_ov,
         )
-        m = bt.run(sym, window, interval=interval, start_bar=warmup, btc_df=btc_df)
+        m = bt.run(sym, window, interval=interval, start_bar=warmup, btc_df=btc_df, funding_series=fund_s)
 
         s = df.index[idx].strftime('%Y-%m-%d')
         e = df.index[min(idx + test_bars - 1, len(df) - 1)].strftime('%Y-%m-%d')
@@ -161,9 +176,10 @@ def run_walk_forward(args):
         tail_bars = len(df) - idx
         window = df.iloc[idx - warmup : len(df)].copy()
         bt = StrategyBacktester(
-            initial_capital=cap, trade_size_usdt=tsize, min_score=mscore
+            initial_capital=cap, trade_size_usdt=tsize, min_score=mscore,
+            market=mkt_mode, leverage=lev_val, enable_cta_trend=cta_ov,
         )
-        m = bt.run(sym, window, interval=interval, start_bar=warmup, btc_df=btc_df)
+        m = bt.run(sym, window, interval=interval, start_bar=warmup, btc_df=btc_df, funding_series=fund_s)
 
         s = df.index[idx].strftime('%Y-%m-%d')
         e = df.index[-1].strftime('%Y-%m-%d')
@@ -316,15 +332,15 @@ def run_walk_forward(args):
 
 def simulate_portfolio(all_trades: list, initial_capital: float = 1000.0,
                        trade_size_usdt: float = 100.0, max_positions: int = 3,
-                       symbol_dfs: dict = None) -> dict:
+                       symbol_dfs: dict = None, leverage: float = 1.0) -> dict:
     """Chronologically simulate a combined portfolio across multiple coins with shared capital.
 
     Enforces:
-    - Shared cash balance
+    - Shared cash balance (margin allocation)
     - Maximum concurrent open positions (default 3)
     - True chronological event ordering (cash freed only after position exit)
-    - Intra-trade mark-to-market drawdown accounting (via bar-by-bar lows/closes when symbol_dfs
-      is provided, plus each taken trade's Maximum Adverse Excursion mae_pct)
+    - Leveraged intra-trade mark-to-market drawdown accounting:
+      Equity = Unallocated Cash + sum(max(0, Allocated Margin + Leveraged Unrealized PnL))
     """
     if not all_trades:
         return {
@@ -343,20 +359,32 @@ def simulate_portfolio(all_trades: list, initial_capital: float = 1000.0,
     trades_skipped = 0
     equity_curve = [initial_capital]
 
+    def _pos_lev(pos_dict) -> float:
+        return max(1.0, float(pos_dict.get('leverage', leverage) or leverage or 1.0))
+
+    def _pos_margin(pos_dict) -> float:
+        m = pos_dict.get('margin_usdt')
+        if m is not None and float(m) > 0:
+            return float(m)
+        return float(trade_size_usdt)
+
     def _mae_unrealized(pos_dict) -> float:
+        m_u = _pos_margin(pos_dict)
         mae = float(pos_dict.get('mae_pct', pos_dict.get('lowest_reached_pct', 0.0)) or 0.0)
-        return min(0.0, trade_size_usdt * (mae / 100.0))
+        notional_u = m_u * _pos_lev(pos_dict)
+        return max(-m_u, min(0.0, notional_u * (mae / 100.0)))
 
     def _settle_position(pos_dict, remaining_open):
         nonlocal cash
+        m_pos = _pos_margin(pos_dict)
         # Record intra-trade mark-to-market trough before settling the trade
-        open_notional_before = (len(remaining_open) + 1) * trade_size_usdt
+        open_notional_before = m_pos + sum(_pos_margin(o) for o in remaining_open)
         worst_unrealized = _mae_unrealized(pos_dict) + sum(_mae_unrealized(o) for o in remaining_open)
         equity_curve.append(cash + open_notional_before + worst_unrealized)
 
         # Settle realized PnL at exit
-        cash += trade_size_usdt + pos_dict['pnl_usdt']
-        open_notional_after = len(remaining_open) * trade_size_usdt
+        cash += m_pos + pos_dict['pnl_usdt']
+        open_notional_after = sum(_pos_margin(o) for o in remaining_open)
         equity_curve.append(cash + open_notional_after)
 
     for t in sorted_trades:
@@ -372,8 +400,9 @@ def simulate_portfolio(all_trades: list, initial_capital: float = 1000.0,
             _settle_position(pos, exited + open_positions)
 
         # Capacity check (cash reflects unallocated capital)
-        if len(open_positions) < max_positions and cash >= trade_size_usdt:
-            cash -= trade_size_usdt
+        req_margin = _pos_margin(t)
+        if len(open_positions) < max_positions and cash >= req_margin:
+            cash -= req_margin
             open_positions.append(t)
             taken_trades.append(t)
             trades_taken += 1
@@ -402,12 +431,15 @@ def simulate_portfolio(all_trades: list, initial_capital: float = 1000.0,
                 sub = sym_df.loc[(sym_df.index >= tr['entry_time']) & (sym_df.index <= tr['exit_time'])]
                 ts_set.update(sub.index.tolist())
 
-        min_seen_factor = {}
+        min_seen_val = {}
 
         def _bar_low_close(pos_dict, at_ts):
             sym = pos_dict.get('symbol')
             entry_px = float(pos_dict.get('entry_price') or 0.0)
             is_sh = str(pos_dict.get('side', 'LONG')).upper() == 'SHORT'
+            m_u = _pos_margin(pos_dict)
+            pos_lev = _pos_lev(pos_dict)
+            notional_u = m_u * pos_lev
             sym_df = symbol_dfs.get(sym) if sym else None
             if sym_df is not None and entry_px > 0 and at_ts in sym_df.index:
                 row = sym_df.loc[at_ts]
@@ -417,18 +449,20 @@ def simulate_portfolio(all_trades: list, initial_capital: float = 1000.0,
                 bar_high = float(row['high'])
                 bar_close = float(row['close'])
                 last_close[sym] = bar_close
-                adverse_factor = max(0.0, 2.0 - (bar_high / entry_px)) if is_sh else (bar_low / entry_px)
-                close_factor = max(0.0, 2.0 - (bar_close / entry_px)) if is_sh else (bar_close / entry_px)
+                adv_ret = ((entry_px - bar_high) / entry_px) if is_sh else ((bar_low - entry_px) / entry_px)
+                cls_ret = ((entry_px - bar_close) / entry_px) if is_sh else ((bar_close - entry_px) / entry_px)
+                adv_val = max(0.0, m_u + notional_u * adv_ret)
+                cls_val = max(0.0, m_u + notional_u * cls_ret)
                 pid = id(pos_dict)
-                prev_min = min_seen_factor.get(pid)
-                min_seen_factor[pid] = adverse_factor if prev_min is None else min(prev_min, adverse_factor)
-                return trade_size_usdt * adverse_factor, trade_size_usdt * close_factor
+                prev_min = min_seen_val.get(pid)
+                min_seen_val[pid] = adv_val if prev_min is None else min(prev_min, adv_val)
+                return adv_val, cls_val
             if entry_px > 0 and sym in last_close and last_close[sym] > 0:
                 px = last_close[sym]
-                cf = max(0.0, 2.0 - (px / entry_px)) if is_sh else (px / entry_px)
-                val = trade_size_usdt * cf
+                cls_ret = ((entry_px - px) / entry_px) if is_sh else ((px - entry_px) / entry_px)
+                val = max(0.0, m_u + notional_u * cls_ret)
                 return val, val
-            return trade_size_usdt, trade_size_usdt
+            return m_u, m_u
 
         for ts in sorted(ts_set):
             exiting_now = [p for p in active if p['exit_time'] <= ts]
@@ -444,37 +478,40 @@ def simulate_portfolio(all_trades: list, initial_capital: float = 1000.0,
                             'lowest_reached_pct' in p and p.get('lowest_reached_pct') is not None
                         )
                         if has_mae:
-                            mae_val = trade_size_usdt + _mae_unrealized(p)
+                            mae_val = max(0.0, _pos_margin(p) + _mae_unrealized(p))
                             pid = id(p)
-                            mae_factor = 1.0 + float(p.get('mae_pct', p.get('lowest_reached_pct', 0.0)) or 0.0) / 100.0
-                            if pid not in min_seen_factor or mae_factor < min_seen_factor[pid]:
+                            if pid not in min_seen_val or mae_val < min_seen_val[pid]:
                                 lv = min(lv, mae_val)
                     pre_settle_low += lv
                 mtm_points.append(pre_settle_low)
 
                 for p in exiting_now:
-                    running_cash += trade_size_usdt + p['pnl_usdt']
+                    running_cash += _pos_margin(p) + p['pnl_usdt']
                 active = continuing
 
             while pending and pending[0]['entry_time'] <= ts:
                 nt = pending.pop(0)
                 if nt['exit_time'] > ts:
-                    running_cash -= trade_size_usdt
+                    running_cash -= _pos_margin(nt)
                     active.append(nt)
                     sym = nt.get('symbol')
                     if sym and sym not in last_close:
                         last_close[sym] = float(nt.get('entry_price') or 0.0)
                 else:
                     # 0-bar trade entered and exited on ts: capture worst adverse excursion then settle PnL
+                    m_0 = _pos_margin(nt)
                     mae = _mae_unrealized(nt)
                     sym = nt.get('symbol')
                     entry_px = float(nt.get('entry_price') or 0.0)
+                    is_sh_0 = str(nt.get('side', 'LONG')).upper() == 'SHORT'
+                    notional_0 = m_0 * _pos_lev(nt)
                     sym_df = symbol_dfs.get(sym) if sym else None
                     if sym_df is not None and entry_px > 0 and ts in sym_df.index:
                         row = sym_df.loc[ts]
                         if isinstance(row, pd.DataFrame):
                             row = row.iloc[0]
-                        bar_adverse = min(0.0, trade_size_usdt * ((float(row['low']) / entry_px) - 1.0))
+                        adv_r0 = ((entry_px - float(row['high'])) / entry_px) if is_sh_0 else ((float(row['low']) / entry_px) - 1.0)
+                        bar_adverse = max(-m_0, min(0.0, notional_0 * adv_r0))
                         mae = min(mae, bar_adverse)
                     if mae < 0:
                         mtm_points.append(running_cash + mae)
@@ -573,7 +610,7 @@ def run_basket(args):
         symbol_dfs[sym] = df
         mkt_mode = getattr(args, 'market', None)
         lev_val = getattr(args, 'leverage', None)
-        cta_on = True if getattr(args, 'cta_trend', False) else None
+        cta_on = _cta_override(args)
         bt = StrategyBacktester(
             initial_capital=cap, trade_size_usdt=tsize, min_score=mscore,
             market=mkt_mode, leverage=lev_val, enable_cta_trend=cta_on,
@@ -586,7 +623,10 @@ def run_basket(args):
         beat_pct = None
         if n_base > 0 and m.get('total_trades', 0) > 0:
             try:
-                base = random_baseline(sym, df, bt.trades, n_base, cap, tsize, mscore, interval=interval)
+                base = random_baseline(
+                    sym, df, bt.trades, n_base, cap, tsize, mscore, interval=interval,
+                    market=mkt_mode, leverage=lev_val, enable_cta_trend=cta_on, funding_series=fund_s,
+                )
                 if base and base.get('runs'):
                     nets    = np.array(base['nets'])
                     actual  = m['net_return_pct']
@@ -646,9 +686,10 @@ def run_basket(args):
 
         # Run true portfolio simulation (shared capital, max concurrent positions)
         max_pos = int(getattr(cfg, 'MAX_OPEN_TRADES', 3)) or 3
+        port_lev = float(getattr(args, 'leverage', None) or (getattr(cfg, 'FUTURES_LEVERAGE', 2) if getattr(args, 'market', None) == 'futures' else 1.0))
         port = simulate_portfolio(all_basket_trades, initial_capital=cap,
                                   trade_size_usdt=tsize, max_positions=max_pos,
-                                  symbol_dfs=symbol_dfs)
+                                  symbol_dfs=symbol_dfs, leverage=port_lev)
 
         print(f'\n  CROSS-ASSET SIGNAL BREADTH ({n} symbols with trades):')
         print(f'    Symbols +Expectancy: {pos_exp}/{n} ({pos_exp / n * 100:.0f}%)')
@@ -742,8 +783,15 @@ def run_monte_carlo(args):
                 btc_df = fetch_historical_candles('BTCUSDT', interval=interval, days=days, refresh=False)
             except Exception:
                 btc_df = None
-    bt = StrategyBacktester(initial_capital=cap, trade_size_usdt=tsize, min_score=mscore)
-    metrics = bt.run(sym, df, interval=interval, btc_df=btc_df)
+    mkt_mode = getattr(args, 'market', None)
+    lev_val  = getattr(args, 'leverage', None)
+    cta_ov   = _cta_override(args)
+    bt = StrategyBacktester(
+        initial_capital=cap, trade_size_usdt=tsize, min_score=mscore,
+        market=mkt_mode, leverage=lev_val, enable_cta_trend=cta_ov,
+    )
+    fund_s = fetch_historical_funding(sym, days=days, refresh=refresh) if bt.is_futures else None
+    metrics = bt.run(sym, df, interval=interval, btc_df=btc_df, funding_series=fund_s)
 
     trades = bt.trades
     if not trades:
@@ -870,6 +918,12 @@ def run_slippage(args):
             except Exception:
                 btc_df = None
 
+    mkt_mode = getattr(args, 'market', None)
+    lev_val  = getattr(args, 'leverage', None)
+    cta_ov   = _cta_override(args)
+    probe_bt = StrategyBacktester(market=mkt_mode, leverage=lev_val, enable_cta_trend=cta_ov)
+    fund_s   = fetch_historical_funding(sym, days=days, refresh=refresh) if probe_bt.is_futures else None
+
     slippages = [0.00, 0.02, 0.05, 0.08, 0.10, 0.15, 0.20, 0.25, 0.30]
     rows = []
 
@@ -877,8 +931,9 @@ def run_slippage(args):
         bt = StrategyBacktester(
             initial_capital=cap, trade_size_usdt=tsize,
             slippage_pct=slip, min_score=mscore,
+            market=mkt_mode, leverage=lev_val, enable_cta_trend=cta_ov,
         )
-        m = bt.run(sym, df, interval=interval, btc_df=btc_df)
+        m = bt.run(sym, df, interval=interval, btc_df=btc_df, funding_series=fund_s)
         rows.append({'slippage': slip, 'metrics': m})
 
     # ── Report ────────────────────────────────────────────────
@@ -1023,7 +1078,9 @@ def main():
     shared.add_argument('--leverage', type=float, default=None,
                         help='Futures leverage (default: FUTURES_LEVERAGE)')
     shared.add_argument('--cta_trend', action='store_true',
-                        help='Enable 4h Multi-Speed CTA Trend Rider alongside Capitulation')
+                        help='Force-enable 4h Multi-Speed CTA Trend Rider')
+    shared.add_argument('--no_cta_trend', action='store_true',
+                        help='Force-disable 4h Multi-Speed CTA Trend Rider')
     shared.add_argument('--refresh', action='store_true',
                         help='Re-download data even if cached')
 

@@ -1475,24 +1475,39 @@ class BinanceFuturesConnector(BinanceConnector):
             return False
 
     def _ensure_one_way_mode(self):
-        """Ensure account uses One-Way Position Mode (dualSidePosition=False) so BUY/SELL + reduceOnly is deterministic."""
+        """Fail-closed verification that the Binance Futures account is in One-Way Mode (`dualSidePosition=False`).
+
+        Refuses to silently mutate account-wide Position Mode unless `FUTURES_AUTO_SWITCH_ONE_WAY=True` is set
+        AND the post-switch state is re-queried and confirmed as `dualSidePosition=False`.
+        """
         if not hasattr(self.client, 'futures_get_position_mode'):
             return
-        try:
-            pm = self._retry(self.client.futures_get_position_mode)
-            if isinstance(pm, dict) and pm.get('dualSidePosition') is True:
-                try:
-                    self.client.futures_change_position_mode(dualSidePosition='false')
-                    log.info("[FUTURES] Switched account position mode from Hedge Mode to One-Way Mode")
-                except BinanceAPIException as e:
-                    if getattr(e, 'code', None) == -4059:
-                        return
-                    log.error(
-                        f"[FUTURES WARNING] Account is in Hedge Mode and could not switch to One-Way Mode ({e}). "
-                        f"Close manual Futures positions and switch Position Mode to 'One-Way Mode' in Binance."
-                    )
-        except Exception as e:
-            log.debug(f"[FUTURES] Position mode check skipped: {e}")
+        pm = self._retry(self.client.futures_get_position_mode)
+        if not isinstance(pm, dict) or 'dualSidePosition' not in pm:
+            raise RuntimeError(
+                "[FUTURES FATAL] Could not verify Binance Futures Position Mode (One-Way Mode required); refusing to start."
+            )
+        if pm.get('dualSidePosition') is False:
+            return
+
+        if getattr(self.cfg, 'FUTURES_AUTO_SWITCH_ONE_WAY', False) and hasattr(self.client, 'futures_change_position_mode'):
+            try:
+                self.client.futures_change_position_mode(dualSidePosition='false')
+            except BinanceAPIException as e:
+                if getattr(e, 'code', None) != -4059:
+                    raise RuntimeError(
+                        f"[FUTURES FATAL] Account is in Hedge Mode and cannot switch to One-Way Mode ({e}). "
+                        f"Close open Futures positions/orders and switch Position Mode to 'One-Way Mode' in Binance."
+                    ) from e
+            pm_after = self._retry(self.client.futures_get_position_mode)
+            if isinstance(pm_after, dict) and pm_after.get('dualSidePosition') is False:
+                log.info("[FUTURES] Verified switch from Hedge Mode to One-Way Mode")
+                return
+
+        raise RuntimeError(
+            "[FUTURES FATAL] Binance Futures account is in Hedge Mode (dualSidePosition=True). "
+            "Switch Position Mode to 'One-Way Mode' in Binance Futures settings before starting."
+        )
 
     def ensure_symbol_setup(self, symbol: str, leverage: int = None) -> bool:
         """Set ISOLATED margin type and target leverage for `symbol` (cached once confirmed)."""
@@ -2257,34 +2272,61 @@ class BinanceFuturesConnector(BinanceConnector):
         # 1. Preferred path: Binance USD-M Algo Order API (`POST /fapi/v1/algoOrder`)
         if hasattr(self.client, '_request_futures_api'):
             sl_algo = None
+            algo_unsupported = False
             try:
                 sl_algo = self._create_algo_conditional(symbol, close_side, 'STOP_MARKET', sl_str)
-                tp_algo = self._create_algo_conditional(symbol, close_side, 'TAKE_PROFIT_MARKET', tp_str)
-                sl_aid = (sl_algo or {}).get('algoId')
-                tp_aid = (tp_algo or {}).get('algoId')
-                if sl_aid is not None and tp_aid is not None:
-                    bracket_id = f"ALGO:{sl_aid}:{tp_aid}"
-                    log.info(f"[FUTURES ALGO BRACKET SUCCESS] {symbol} protected on exchange ({bracket_id})")
-                    return {'orderListId': bracket_id, 'sl_algo_id': sl_aid, 'tp_algo_id': tp_aid}
-                self._cancel_algo_open_orders(symbol)
             except BinanceAPIException as e:
-                if sl_algo is not None:
-                    self._cancel_algo_open_orders(symbol)
                 code = getattr(e, 'code', None)
                 if code == -1013:
                     self._last_oco_filter_rejected = True
                     return None
-                # Do NOT fall through to deprecated /fapi/v1/order (-4120) on real trigger/margin rejections (e.g. -2021)
-                if getattr(e, 'status_code', None) != 404:
-                    log.warning(f"[FUTURES ALGO BRACKET FAILED] {symbol}: {e}")
+                if getattr(e, 'status_code', None) == 404:
+                    algo_unsupported = True
+                else:
+                    log.warning(f"[FUTURES ALGO SL FAILED] {symbol}: {e}")
                     return None
             except Exception as e:
-                if sl_algo is not None:
-                    self._cancel_algo_open_orders(symbol)
-                log.debug(f"[FUTURES ALGO BRACKET] Falling back to standard order API for {symbol}: {e}")
+                if 'Unexpected' in str(e):
+                    algo_unsupported = True
+                else:
+                    log.warning(f"[FUTURES ALGO SL FAILED] {symbol}: {e}")
+                    return None
+
+            if not algo_unsupported:
+                sl_aid = (sl_algo or {}).get('algoId')
+                if sl_aid is None:
+                    return None
+                # STOP_MARKET is now LIVE on Binance — NEVER cancel it if TAKE_PROFIT_MARKET fails!
+                try:
+                    tp_algo = self._create_algo_conditional(symbol, close_side, 'TAKE_PROFIT_MARKET', tp_str)
+                    tp_aid = (tp_algo or {}).get('algoId')
+                except Exception as tp_err:
+                    log.warning(
+                        f"[FUTURES PARTIAL PROTECTION] {symbol} STOP_MARKET (algoId={sl_aid}) is ACTIVE on Binance, "
+                        f"but TAKE_PROFIT_MARKET failed ({tp_err}); preserving exchange Stop-Loss!"
+                    )
+                    return {
+                        'orderListId': f"ALGO:{sl_aid}:NONE",
+                        'sl_algo_id': sl_aid,
+                        'tp_algo_id': None,
+                        'partial_protection': True,
+                    }
+                if tp_aid is not None:
+                    bracket_id = f"ALGO:{sl_aid}:{tp_aid}"
+                    log.info(f"[FUTURES ALGO BRACKET SUCCESS] {symbol} protected on exchange ({bracket_id})")
+                    return {'orderListId': bracket_id, 'sl_algo_id': sl_aid, 'tp_algo_id': tp_aid}
+                log.warning(
+                    f"[FUTURES PARTIAL PROTECTION] {symbol} STOP_MARKET (algoId={sl_aid}) is ACTIVE on Binance, "
+                    f"but TAKE_PROFIT_MARKET returned no algoId; preserving exchange Stop-Loss!"
+                )
+                return {
+                    'orderListId': f"ALGO:{sl_aid}:NONE",
+                    'sl_algo_id': sl_aid,
+                    'tp_algo_id': None,
+                    'partial_protection': True,
+                }
 
         # 2. Fallback path: `futures_create_order` (`/fapi/v1/order`)
-        sl_order = None
         try:
             sl_order = self._retry(
                 self.client.futures_create_order,
@@ -2296,6 +2338,21 @@ class BinanceFuturesConnector(BinanceConnector):
                 workingType='MARK_PRICE',
                 priceProtect='TRUE',
             )
+        except (BinanceAPIException, BinanceOrderException) as e:
+            if getattr(e, 'code', None) == -1013:
+                self._last_oco_filter_rejected = True
+            log.warning(f"[FUTURES SL FAILED] Could not place STOP_MARKET for {symbol}: {e}")
+            return None
+        except Exception as e:
+            log.warning(f"[FUTURES SL FAILED] Could not place STOP_MARKET for {symbol}: {e}")
+            return None
+
+        sl_oid = (sl_order or {}).get('orderId')
+        if sl_oid is None:
+            return None
+
+        # STOP_MARKET is now LIVE on Binance — NEVER cancel it if TAKE_PROFIT_MARKET fails!
+        try:
             tp_order = self._retry(
                 self.client.futures_create_order,
                 symbol=symbol,
@@ -2306,26 +2363,29 @@ class BinanceFuturesConnector(BinanceConnector):
                 workingType='MARK_PRICE',
                 priceProtect='TRUE',
             )
-            sl_oid = (sl_order or {}).get('orderId')
             tp_oid = (tp_order or {}).get('orderId')
-            if sl_oid is None or tp_oid is None:
-                self.cancel_open_orders(symbol)
-                return None
-            bracket_id = f"{sl_oid}:{tp_oid}"
-            log.info(f"[FUTURES BRACKET SUCCESS] {symbol} protected on exchange (BracketId: {bracket_id})")
-            return {'orderListId': bracket_id, 'sl_order_id': sl_oid, 'tp_order_id': tp_oid}
-        except (BinanceAPIException, BinanceOrderException) as e:
-            if sl_order is not None:
-                self.cancel_open_orders(symbol)
-            if getattr(e, 'code', None) == -1013:
-                self._last_oco_filter_rejected = True
-            log.warning(f"[FUTURES BRACKET FAILED] Could not place SL/TP for {symbol}: {e}. (Monitor loop active)")
-            return None
-        except Exception as e:
-            if sl_order is not None:
-                self.cancel_open_orders(symbol)
-            log.warning(f"[FUTURES BRACKET FAILED] Could not place SL/TP for {symbol}: {e}")
-            return None
+        except Exception as tp_err:
+            log.warning(
+                f"[FUTURES PARTIAL PROTECTION] {symbol} STOP_MARKET (orderId={sl_oid}) is ACTIVE on Binance, "
+                f"but TAKE_PROFIT_MARKET failed ({tp_err}); preserving exchange Stop-Loss!"
+            )
+            return {
+                'orderListId': f"{sl_oid}:NONE",
+                'sl_order_id': sl_oid,
+                'tp_order_id': None,
+                'partial_protection': True,
+            }
+
+        if tp_oid is None:
+            return {
+                'orderListId': f"{sl_oid}:NONE",
+                'sl_order_id': sl_oid,
+                'tp_order_id': None,
+                'partial_protection': True,
+            }
+        bracket_id = f"{sl_oid}:{tp_oid}"
+        log.info(f"[FUTURES BRACKET SUCCESS] {symbol} protected on exchange (BracketId: {bracket_id})")
+        return {'orderListId': bracket_id, 'sl_order_id': sl_oid, 'tp_order_id': tp_oid}
 
     def _reconcile_algo_bracket(self, symbol: str, order_list_id: str, id_parts: list) -> dict:
         """Reconcile an `ALGO:sl_aid:tp_aid` conditional bracket via `GET /fapi/v1/algoOrder`.
@@ -2431,15 +2491,15 @@ class BinanceFuturesConnector(BinanceConnector):
         return {'status': 'CANCELED', 'order_list_id': order_list_id, 'qty': 0.0}
 
     def get_oco_fill(self, symbol: str, order_list_id, since_ms: int = 0) -> dict:
-        """Reconcile Futures protective bracket (`'ALGO:sl:tp'` or `'sl:tp'`) and cancel sibling leg when one fills."""
+        """Reconcile Futures protective bracket (`'ALGO:sl:tp'`, `'ALGO:sl:NONE'`, or `'sl:tp'`) and cancel sibling leg when one fills."""
         raw_id = str(order_list_id or '')
         if raw_id.startswith('ALGO:'):
-            parts = [p.strip() for p in raw_id[5:].split(':') if p.strip()]
+            parts = [p.strip() for p in raw_id[5:].split(':') if p.strip() and p.strip().upper() != 'NONE']
             if not parts:
                 return {'status': 'UNKNOWN', 'order_list_id': order_list_id}
             return self._reconcile_algo_bracket(symbol, raw_id, parts)
 
-        parts = [p.strip() for p in raw_id.split(':') if p.strip()]
+        parts = [p.strip() for p in raw_id.split(':') if p.strip() and p.strip().upper() != 'NONE']
         if not parts:
             return {'status': 'UNKNOWN', 'order_list_id': order_list_id}
 
