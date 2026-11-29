@@ -29,6 +29,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 import pandas as pd
 import numpy as np
+import requests
 
 try:
     from binance.client import Client
@@ -117,17 +118,75 @@ def fetch_historical_candles(symbol: str, interval: str = "15m", days: int = Non
           f"({df.index[0].strftime('%Y-%m-%d')} → {df.index[-1].strftime('%Y-%m-%d')})")
     return df
 
+
+def fetch_historical_funding(symbol: str, days: int = 90, refresh: bool = False) -> pd.Series:
+    """Fetch historical 8h Perpetual funding rates from public Binance fapi (rounded to exact hours)."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    cache_file = DATA_DIR / f"{symbol}_funding_{days}d.csv"
+    if cache_file.exists() and not refresh:
+        try:
+            fdf = pd.read_csv(cache_file, parse_dates=['fundingTime'], index_col='fundingTime')
+            fdf.index = fdf.index.round('1h')
+            fdf = fdf[~fdf.index.duplicated(keep='last')]
+            return fdf['fundingRate'].astype(float)
+        except Exception:
+            pass
+    end_ms = int(pd.Timestamp.now(tz='UTC').timestamp() * 1000)
+    start_ms = end_ms - int(days) * 86400_000
+    rows = []
+    cur = start_ms
+    sess = requests.Session()
+    try:
+        while cur < end_ms:
+            r = sess.get(
+                'https://fapi.binance.com/fapi/v1/fundingRate',
+                params={'symbol': symbol, 'startTime': cur, 'endTime': end_ms, 'limit': 1000},
+                timeout=10,
+            )
+            if r.status_code != 200:
+                break
+            batch = r.json()
+            if not batch:
+                break
+            rows.extend(batch)
+            last_ts = int(batch[-1]['fundingTime'])
+            if last_ts <= cur or len(batch) < 1000:
+                break
+            cur = last_ts + 1000
+    except Exception:
+        return pd.Series(dtype=float)
+    if not rows:
+        return pd.Series(dtype=float)
+    fdf = pd.DataFrame(rows)
+    fdf['fundingTime'] = pd.to_datetime(fdf['fundingTime'].astype('int64'), unit='ms', utc=True).dt.round('1h')
+    fdf['fundingRate'] = fdf['fundingRate'].astype(float)
+    fdf = fdf.drop_duplicates(subset=['fundingTime']).set_index('fundingTime').sort_index()
+    fdf[['fundingRate']].to_csv(cache_file)
+    return fdf['fundingRate']
+
 class StrategyBacktester:
     def __init__(self,
                  initial_capital: float = 1000.0,
                  trade_size_usdt: float = 100.0,
-                 fee_pct: float = 0.1,
+                 fee_pct: float = None,
                  slippage_pct: float = 0.05,
-                 min_score: float = None):
+                 min_score: float = None,
+                 market: str = None,
+                 leverage: float = None,
+                 direction: str = None,
+                 enable_cta_trend: bool = None):
         self.initial_capital = initial_capital
         self.capital = initial_capital
         self.trade_size_usdt = trade_size_usdt
-        self.fee_pct = fee_pct / 100.0
+        self.market = str(market or getattr(cfg, 'TRADING_MARKET', 'spot') or 'spot').strip().lower()
+        self.is_futures = (self.market == 'futures')
+        self.leverage = float(leverage if leverage is not None else (getattr(cfg, 'FUTURES_LEVERAGE', 2) if self.is_futures else 1.0))
+        if not self.is_futures:
+            self.leverage = 1.0
+        self.direction = str(direction or (getattr(cfg, 'FUTURES_DIRECTION', 'both') if self.is_futures else 'long_only')).lower()
+        self.enable_cta_trend = bool(enable_cta_trend if enable_cta_trend is not None else False)
+        eff_fee = float(fee_pct) if fee_pct is not None else (0.05 if self.is_futures else 0.10)
+        self.fee_pct = eff_fee / 100.0
         self.slippage_pct = slippage_pct / 100.0
         # Threshold comes from config.py unless explicitly overridden
         self.min_score = float(min_score) if min_score is not None else float(getattr(cfg, 'MIN_SCORE_TO_TRADE', 60))
@@ -137,7 +196,7 @@ class StrategyBacktester:
     def run(self, symbol: str, df: pd.DataFrame, entry_mode: str = 'signal',
             random_prob: float = 0.0, seed: int = None, _check_entry_bar: bool = True,
             interval: str = '15m', start_bar: int = 55,
-            btc_df: pd.DataFrame = None) -> dict:
+            btc_df: pd.DataFrame = None, funding_series: pd.Series = None) -> dict:
         """entry_mode='signal' -> the strategy's scoring; 'random' -> enter with probability
         `random_prob` on every eligible bar (baseline with identical exits and costs)."""
         self.trades = []
@@ -164,7 +223,38 @@ class StrategyBacktester:
         bb_mid = close.rolling(20).mean()
         bb_std = close.rolling(20).std()
         bb_low_series = bb_mid - 2.0 * bb_std
+        bb_up_series = bb_mid + 2.0 * bb_std
         strategy_mode = getattr(cfg, 'STRATEGY_MODE', 'capitulation')
+
+        fund_clean = None
+        fund_ffill = None
+        if self.is_futures and funding_series is not None and not funding_series.empty and isinstance(df.index, pd.DatetimeIndex):
+            fs = funding_series.copy()
+            fs.index = fs.index.round('1h')
+            fund_clean = fs[~fs.index.duplicated(keep='last')]
+            fund_ffill = fund_clean.reindex(df.index, method='ffill').fillna(0.0) * 100.0
+
+        df_4h_cta = None
+        if self.enable_cta_trend and isinstance(df.index, pd.DatetimeIndex):
+            d4 = df.resample('4h').agg({
+                'open': 'first', 'high': 'max', 'low': 'min', 'close': 'last', 'volume': 'sum'
+            }).dropna()
+            donch_b = int(getattr(cfg, 'CTA_DONCHIAN_BARS', 120) or 120)
+            if len(d4) >= max(205, donch_b + 5):
+                c4, h4, l4 = d4['close'], d4['high'], d4['low']
+                tr4 = pd.concat([h4 - l4, (h4 - c4.shift()).abs(), (l4 - c4.shift()).abs()], axis=1).max(axis=1)
+                atr4 = tr4.ewm(alpha=1 / 14, adjust=False).mean()
+                f1 = (c4.ewm(span=12, adjust=False).mean() - c4.ewm(span=48, adjust=False).mean()) / atr4.replace(0, np.nan)
+                f2 = (c4.ewm(span=24, adjust=False).mean() - c4.ewm(span=96, adjust=False).mean()) / atr4.replace(0, np.nan)
+                f3 = (c4.ewm(span=48, adjust=False).mean() - c4.ewm(span=192, adjust=False).mean()) / atr4.replace(0, np.nan)
+                d4['forecast'] = 0.35 * f1 + 0.35 * f2 + 0.30 * f3
+                d4['atr4'] = atr4
+                d4['ema200'] = c4.ewm(span=200, adjust=False).mean()
+                d4['hi_chan'] = h4.shift(1).rolling(donch_b).max()
+                d4['lo_chan'] = l4.shift(1).rolling(donch_b).min()
+                # Shift 4h open_time by +4h so bar at HH+4:00 evaluates only completed 4h candle
+                d4.index = d4.index + pd.Timedelta(hours=4)
+                df_4h_cta = d4
 
         tr = pd.concat([
             high - low,
@@ -254,7 +344,7 @@ class StrategyBacktester:
                 btc_bull_1h = (btc_1h['close'] >= btc_ema).copy()
                 # Shift 1h open_time by +1h so bar i only evaluates completed 1h BTC candles
                 btc_bull_1h.index = btc_bull_1h.index + pd.Timedelta(hours=1)
-                btc_bull_aligned = btc_bull_1h.reindex(df.index).ffill().fillna(False).astype(bool)
+                btc_bull_aligned = btc_bull_1h.reindex(df.index, method='ffill').fillna(False).astype(bool)
             else:
                 # Fail closed when BTC history < EMA period (matches scanner.check_btc_regime)
                 btc_bull_aligned = pd.Series(False, index=df.index, dtype=bool)
@@ -285,96 +375,189 @@ class StrategyBacktester:
             # Snapshot pre-bar stop and peak before updating with current bar's range
             # (prevents same-bar lookahead where a green candle's high arms BE/trailing
             # and retroactively stops out against the same candle's starting low/open).
+            is_short = (position.get('side', 'LONG') == 'SHORT')
+            is_cta = (position.get('kind', 'scanner') == 'cta_trend')
             prev_sl = position['stop_loss']
             prev_highest = position['highest']
+            prev_lowest = position['lowest']
 
             if high_price > position['highest']:
                 position['highest'] = high_price
             if low_price < position['lowest']:
                 position['lowest'] = low_price
 
-            prev_peak_gain = (prev_highest - position['entry_price']) / position['entry_price']
-            peak_gain = (position['highest'] - position['entry_price']) / position['entry_price']
-
             exit_price = None
             reason = None
 
-            if low_price <= prev_sl:                                    # 1. Stop loss active at bar open (conservative)
-                exit_price = min(prev_sl, curr_bar['open'])
-                reason = "STOP_LOSS"
-            elif high_price >= position['take_profit']:                 # 2. Take profit
-                exit_price = max(position['take_profit'], curr_bar['open'])
-                reason = "TAKE_PROFIT"
+            if is_cta:
+                chand_mult = float(getattr(cfg, 'CTA_CHANDELIER_ATR_MULT', 3.5) or 3.5)
+                cta_be_trig = float(getattr(cfg, 'CTA_BREAK_EVEN_TRIGGER_PCT', 3.2) or 0.0) / 100.0
+                stag_h = float(getattr(cfg, 'CTA_STAGNATION_HOURS', 20.0) or 0.0)
+                stag_mfe = float(getattr(cfg, 'CTA_STAGNATION_MAX_MFE_PCT', 1.8) or 1.8) / 100.0
+                stag_loss = float(getattr(cfg, 'CTA_STAGNATION_LOSS_PCT', 1.5) or 1.5) / 100.0
+                if is_short:
+                    peak_gain = (position['entry_price'] - position['lowest']) / position['entry_price']
+                    if high_price >= prev_sl:
+                        exit_price, reason = max(prev_sl, curr_bar['open']), "STOP_LOSS"
+                    elif low_price <= position['take_profit']:
+                        exit_price, reason = min(position['take_profit'], curr_bar['open']), "TAKE_PROFIT"
+                    else:
+                        if cta_be_trig > 0 and be_enabled and peak_gain >= cta_be_trig and not position['be_activated']:
+                            position['stop_loss'] = min(position['stop_loss'], position['entry_price'] * (1 - be_stop_pct - 2 * self.slippage_pct))
+                            position['be_activated'] = True
+                        if stag_h > 0 and bars_held * self._bar_minutes >= stag_h * 60.0 and peak_gain < stag_mfe and close_price >= position['entry_price'] * (1.0 + stag_loss):
+                            exit_price, reason = close_price, "TREND_INVALIDATED"
+                        elif df_4h_cta is not None and curr_time in df_4h_cta.index:
+                            r4 = df_4h_cta.loc[curr_time]
+                            atr4_v = float(r4['atr4']) if not np.isnan(r4['atr4']) else position['atr']
+                            if bars_held * self._bar_minutes >= 1440 and float(r4['forecast']) > 0.15:
+                                exit_price, reason = curr_bar['open'], "TREND_INVALIDATED"
+                            else:
+                                position['stop_loss'] = min(position['stop_loss'], position['lowest'] + chand_mult * atr4_v)
+                else:
+                    peak_gain = (position['highest'] - position['entry_price']) / position['entry_price']
+                    if low_price <= prev_sl:
+                        exit_price, reason = min(prev_sl, curr_bar['open']), "STOP_LOSS"
+                    elif high_price >= position['take_profit']:
+                        exit_price, reason = max(position['take_profit'], curr_bar['open']), "TAKE_PROFIT"
+                    else:
+                        if cta_be_trig > 0 and be_enabled and peak_gain >= cta_be_trig and not position['be_activated']:
+                            position['stop_loss'] = max(position['stop_loss'], position['entry_price'] * (1 + be_stop_pct + 2 * self.slippage_pct))
+                            position['be_activated'] = True
+                        if stag_h > 0 and bars_held * self._bar_minutes >= stag_h * 60.0 and peak_gain < stag_mfe and close_price <= position['entry_price'] * (1.0 - stag_loss):
+                            exit_price, reason = close_price, "TREND_INVALIDATED"
+                        elif df_4h_cta is not None and curr_time in df_4h_cta.index:
+                            r4 = df_4h_cta.loc[curr_time]
+                            atr4_v = float(r4['atr4']) if not np.isnan(r4['atr4']) else position['atr']
+                            if bars_held * self._bar_minutes >= 1440 and float(r4['forecast']) < -0.15:
+                                exit_price, reason = curr_bar['open'], "TREND_INVALIDATED"
+                            else:
+                                position['stop_loss'] = max(position['stop_loss'], position['highest'] - chand_mult * atr4_v)
+            elif is_short:
+                prev_peak_gain = (position['entry_price'] - prev_lowest) / position['entry_price']
+                peak_gain = (position['entry_price'] - position['lowest']) / position['entry_price']
+                if high_price >= prev_sl:
+                    exit_price, reason = max(prev_sl, curr_bar['open']), "STOP_LOSS"
+                elif low_price <= position['take_profit']:
+                    exit_price, reason = min(position['take_profit'], curr_bar['open']), "TAKE_PROFIT"
+                else:
+                    if trailing_enabled and prev_peak_gain >= trail_trigger:
+                        trail_level = prev_lowest * (1 + trailing_offset)
+                        if high_price >= trail_level:
+                            exit_price, reason = max(trail_level, curr_bar['open']), "TRAILING_STOP"
+                    if exit_price is None and trailing_enabled and peak_gain >= trail_trigger:
+                        curr_trail_level = position['lowest'] * (1 + trailing_offset)
+                        if close_price >= curr_trail_level:
+                            exit_price, reason = curr_trail_level, "TRAILING_STOP"
+                    if exit_price is None and strategy_mode == 'capitulation' and bars_held >= 1:
+                        decay_bars = 2 if interval == '1h' else 3
+                        req_mult = 1.0 - (0.0055 if bars_held >= decay_bars else 0.012)
+                        if close_price <= ema21.iloc[i] and close_price <= position['entry_price'] * req_mult:
+                            exit_price, reason = close_price, "TAKE_PROFIT"
+                    if exit_price is None and bars_held >= max_hold_bars:
+                        if bars_held >= 2 * max_hold_bars:
+                            exit_price, reason = close_price, "HOLD_TIMEOUT"
+                        elif close_price > ema21.iloc[i]:
+                            exit_price, reason = close_price, "TREND_INVALIDATED"
+                if exit_price is None and be_enabled and peak_gain >= be_trigger and not position['be_activated']:
+                    max_be = position['entry_price'] * (1 - be_stop_pct - 2 * self.slippage_pct)
+                    if max_be < position['stop_loss']:
+                        position['stop_loss'] = max_be
+                        position['be_activated'] = True
             else:
-                if trailing_enabled and prev_peak_gain >= trail_trigger:  # 3a. Trailing stop armed on prior bar
-                    trail_level = prev_highest * (1 - trailing_offset)
-                    if low_price <= trail_level:
-                        exit_price = min(trail_level, curr_bar['open'])
-                        reason = "TRAILING_STOP"
-                if exit_price is None and trailing_enabled and peak_gain >= trail_trigger:  # 3b. Same-bar peak reversal by close
-                    curr_trail_level = position['highest'] * (1 - trailing_offset)
-                    if close_price <= curr_trail_level:
-                        exit_price = curr_trail_level
-                        reason = "TRAILING_STOP"
-                if exit_price is None and strategy_mode == 'capitulation' and bars_held >= 1:  # 3c. EMA21 reversion profit-take
-                    if position.get('tf') == '1h' and ema21_1h_aligned is not None:
-                        if bars_held >= 4 and getattr(curr_time, 'minute', 45) == 45:
-                            target_ema = ema21_1h_aligned.iloc[i]
-                            req_mult = 1.0055 if bars_held >= 8 else 1.012
-                            if not np.isnan(target_ema) and close_price >= target_ema and close_price >= position['entry_price'] * req_mult:
+                prev_peak_gain = (prev_highest - position['entry_price']) / position['entry_price']
+                peak_gain = (position['highest'] - position['entry_price']) / position['entry_price']
+
+                if low_price <= prev_sl:                                    # 1. Stop loss active at bar open (conservative)
+                    exit_price = min(prev_sl, curr_bar['open'])
+                    reason = "STOP_LOSS"
+                elif high_price >= position['take_profit']:                 # 2. Take profit
+                    exit_price = max(position['take_profit'], curr_bar['open'])
+                    reason = "TAKE_PROFIT"
+                else:
+                    if trailing_enabled and prev_peak_gain >= trail_trigger:  # 3a. Trailing stop armed on prior bar
+                        trail_level = prev_highest * (1 - trailing_offset)
+                        if low_price <= trail_level:
+                            exit_price = min(trail_level, curr_bar['open'])
+                            reason = "TRAILING_STOP"
+                    if exit_price is None and trailing_enabled and peak_gain >= trail_trigger:  # 3b. Same-bar peak reversal by close
+                        curr_trail_level = position['highest'] * (1 - trailing_offset)
+                        if close_price <= curr_trail_level:
+                            exit_price = curr_trail_level
+                            reason = "TRAILING_STOP"
+                    if exit_price is None and strategy_mode == 'capitulation' and bars_held >= 1:  # 3c. EMA21 reversion profit-take
+                        if position.get('tf') == '1h' and ema21_1h_aligned is not None:
+                            if bars_held >= 4 and getattr(curr_time, 'minute', 45) == 45:
+                                target_ema = ema21_1h_aligned.iloc[i]
+                                req_mult = 1.0055 if bars_held >= 8 else 1.012
+                                if not np.isnan(target_ema) and close_price >= target_ema and close_price >= position['entry_price'] * req_mult:
+                                    exit_price = close_price
+                                    reason = "TAKE_PROFIT"
+                        else:
+                            decay_bars = 2 if interval == '1h' else 3
+                            req_mult = 1.0055 if bars_held >= decay_bars else 1.012
+                            if close_price >= ema21.iloc[i] and close_price >= position['entry_price'] * req_mult:
                                 exit_price = close_price
                                 reason = "TAKE_PROFIT"
-                    else:
-                        decay_bars = 2 if interval == '1h' else 3
-                        req_mult = 1.0055 if bars_held >= decay_bars else 1.012
-                        if close_price >= ema21.iloc[i] and close_price >= position['entry_price'] * req_mult:
+                    if exit_price is None and bars_held >= max_hold_bars:   # 4. Trend invalidation / hard timeout
+                        if bars_held >= 2 * max_hold_bars:
                             exit_price = close_price
-                            reason = "TAKE_PROFIT"
-                if exit_price is None and bars_held >= max_hold_bars:   # 4. Trend invalidation / hard timeout
-                    if bars_held >= 2 * max_hold_bars:
-                        exit_price = close_price
-                        reason = "HOLD_TIMEOUT"
-                    elif position.get('tf') == '1h' and ema21_1h_aligned is not None:
-                        if getattr(curr_time, 'minute', 45) == 45 and close_price < ema21_1h_aligned.iloc[i]:
+                            reason = "HOLD_TIMEOUT"
+                        elif position.get('tf') == '1h' and ema21_1h_aligned is not None:
+                            if getattr(curr_time, 'minute', 45) == 45 and close_price < ema21_1h_aligned.iloc[i]:
+                                exit_price = close_price
+                                reason = "TREND_INVALIDATED"
+                        elif close_price < ema21.iloc[i]:
                             exit_price = close_price
                             reason = "TREND_INVALIDATED"
-                    elif close_price < ema21.iloc[i]:
-                        exit_price = close_price
-                        reason = "TREND_INVALIDATED"
 
-            # Arm Break-Even at end of bar if position remains open (covers round-trip fees + slippage)
-            if exit_price is None and be_enabled and peak_gain >= be_trigger and not position['be_activated']:
-                min_be = position['entry_price'] * (1 + be_stop_pct + 2 * self.slippage_pct)
-                if min_be > position['stop_loss']:
-                    position['stop_loss'] = min_be
-                    position['be_activated'] = True
+                # Arm Break-Even at end of bar if position remains open (covers round-trip fees + slippage)
+                if exit_price is None and be_enabled and peak_gain >= be_trigger and not position['be_activated']:
+                    min_be = position['entry_price'] * (1 + be_stop_pct + 2 * self.slippage_pct)
+                    if min_be > position['stop_loss']:
+                        position['stop_loss'] = min_be
+                        position['be_activated'] = True
 
             if exit_price is not None:
-                # Apply exit slippage & fees
-                exit_price_net = exit_price * (1 - self.slippage_pct)
-                trade_val_entry = position['entry_price_net'] * position['qty']
-                trade_val_exit = exit_price_net * position['qty']
+                # Apply exit slippage & fees (+ accumulated Perpetual 8h funding)
+                if is_short:
+                    exit_price_net = exit_price * (1 + self.slippage_pct)
+                    trade_val_entry = position['entry_price_net'] * position['qty']
+                    trade_val_exit = exit_price_net * position['qty']
+                    gross_price_pnl = trade_val_entry - trade_val_exit
+                    mfe = ((position['entry_price'] - position['lowest']) / position['entry_price']) * 100.0
+                    mae = ((position['entry_price'] - position['highest']) / position['entry_price']) * 100.0
+                else:
+                    exit_price_net = exit_price * (1 - self.slippage_pct)
+                    trade_val_entry = position['entry_price_net'] * position['qty']
+                    trade_val_exit = exit_price_net * position['qty']
+                    gross_price_pnl = trade_val_exit - trade_val_entry
+                    mfe = ((position['highest'] - position['entry_price']) / position['entry_price']) * 100.0
+                    mae = ((position['lowest'] - position['entry_price']) / position['entry_price']) * 100.0
 
                 fee_entry = trade_val_entry * self.fee_pct
                 fee_exit = trade_val_exit * self.fee_pct
                 total_fees = fee_entry + fee_exit
+                funding_usdt = float(position.get('funding_usdt', 0.0))
 
-                pnl_usdt = (trade_val_exit - trade_val_entry) - total_fees
-                pnl_pct = (pnl_usdt / trade_val_entry) * 100.0
+                price_pnl_usdt = gross_price_pnl - total_fees
+                pnl_usdt = price_pnl_usdt + funding_usdt
+                margin_used = max(position.get('margin_usdt', trade_val_entry / max(self.leverage, 1.0)), 1e-9)
+                pnl_pct = (pnl_usdt / margin_used) * 100.0
 
-                self.capital += pnl_usdt
-
-                mfe = ((position['highest'] - position['entry_price']) / position['entry_price']) * 100.0
-                mae = ((position['lowest'] - position['entry_price']) / position['entry_price']) * 100.0
+                self.capital += price_pnl_usdt  # funding_usdt was settled bar-by-bar onto self.capital
 
                 self.trades.append({
                     'symbol': symbol,
+                    'side': position.get('side', 'LONG'),
+                    'kind': position.get('kind', 'scanner'),
                     'entry_time': position['entry_time'],
                     'exit_time': curr_time,
                     'entry_price': position['entry_price'],
                     'exit_price': exit_price,
                     'pnl_pct': pnl_pct,
                     'pnl_usdt': pnl_usdt,
+                    'funding_usdt': round(funding_usdt, 4),
                     'mfe_pct': mfe,
                     'mae_pct': mae,
                     'bars_held': bars_held,
@@ -400,9 +583,20 @@ class StrategyBacktester:
             curr_bar = df.iloc[i]
             curr_time = df.index[i]
 
+            # Settle 8h Perpetual funding on open Futures positions (00:00, 08:00, 16:00 UTC)
+            if self.is_futures and position is not None and fund_clean is not None and curr_time in fund_clean.index:
+                fr = float(fund_clean.loc[curr_time])
+                notional_now = position['qty'] * float(curr_bar['open'])
+                f_pnl = (-notional_now * fr) if position.get('side', 'LONG') == 'LONG' else (notional_now * fr)
+                self.capital += f_pnl
+                position['funding_usdt'] = float(position.get('funding_usdt', 0.0)) + f_pnl
+
             # Bar-by-bar equity: mark-to-market including open position
             if position is not None:
-                unrealised = (curr_bar['close'] - position['entry_price_net']) * position['qty']
+                if position.get('side', 'LONG') == 'SHORT':
+                    unrealised = (position['entry_price_net'] - curr_bar['close']) * position['qty']
+                else:
+                    unrealised = (curr_bar['close'] - position['entry_price_net']) * position['qty']
                 self._equity_curve.append(self.capital + unrealised)
             else:
                 self._equity_curve.append(self.capital)
@@ -421,6 +615,8 @@ class StrategyBacktester:
                 continue
 
             entry_tf = interval
+            entry_side = 'LONG'
+            entry_kind = 'scanner'
             if entry_mode == 'random':
                 if rng.random() >= random_prob:
                     continue
@@ -431,6 +627,7 @@ class StrategyBacktester:
                 p_low = low.iloc[i-1]
                 p_open = open_p.iloc[i-1]
                 p_vol = vol.iloc[i-1]
+                is_btc_bull = bool(btc_bull_aligned.iloc[i]) if btc_bull_aligned is not None else True
 
                 pct_24h = 0.0
                 if strategy_mode == 'capitulation':
@@ -442,65 +639,117 @@ class StrategyBacktester:
                     max_dump = getattr(cfg, 'MAX_24H_DUMP_PCT', -18.0)
                     max_high_dump = getattr(cfg, 'MAX_24H_HIGH_DUMP_PCT', max_dump)
                     pump_penalty = 0.0
+                    valid_long_24h = True
                     if i - 1 >= bars_24h and close.iloc[i - 1 - bars_24h] > 0:
                         pct_24h = ((p_close - close.iloc[i - 1 - bars_24h]) / close.iloc[i - 1 - bars_24h]) * 100.0
                         if pct_24h < max_dump or pct_24h > getattr(cfg, 'PARABOLIC_PUMP_MAX_PCT', 25.0):
-                            continue
-                        if pct_24h > 15.0:
+                            valid_long_24h = False
+                        elif pct_24h > 15.0:
                             pump_penalty = -20.0
-                    if i >= bars_24h:
+                    if valid_long_24h and i >= bars_24h:
                         hi_24h = float(high.iloc[i - bars_24h:i].max())
                         if hi_24h > 0 and ((p_close - hi_24h) / hi_24h) * 100.0 < max_high_dump:
-                            continue
+                            valid_long_24h = False
 
-                    score = 0.0
-                    # Check 15m setup unless symbol is designated 1h-only
-                    if not (dual_tf and symbol in one_hour_only):
-                        bb_low_val = bb_low_series.iloc[i-1]
-                        if not np.isnan(bb_low_val) and p_close <= bb_low_val:
+                    best_candidates = []  # (score, side, kind, atr_to_use, tf_to_use)
+
+                    # A. Long Capitulation
+                    if valid_long_24h and (not self.is_futures or self.direction in ('long_only', 'both')):
+                        l_score = 0.0
+                        l_atr = atr_val
+                        l_tf = interval
+                        if not (dual_tf and symbol in one_hour_only):
+                            bb_low_val = bb_low_series.iloc[i-1]
+                            if not np.isnan(bb_low_val) and p_close <= bb_low_val:
+                                rsi_val = rsi_series.iloc[i-1]
+                                v_ma = vol_ma.iloc[i-1]
+                                v_ratio = p_vol / v_ma if (not np.isnan(v_ma) and v_ma > 0) else 1.0
+                                stretch_pct = ((ema21.iloc[i-1] - p_close) / p_close) * 100.0 if p_close > 0 else 0.0
+                                is_bull = p_close >= (ema200.iloc[i-1] * 0.992)
+
+                                if interval == '15m':
+                                    rsi_bull, st_bull, vr_bull = 25.0, 2.0, 1.5
+                                    rsi_bear, st_bear, vr_bear = 20.0, 3.2, 2.0
+                                else:
+                                    rsi_bull, st_bull, vr_bull = 26.0, 2.0, 1.5
+                                    rsi_bear, st_bear, vr_bear = 20.0, 4.0, 2.0
+
+                                if rsi_val <= rsi_bear and stretch_pct >= st_bear and v_ratio >= vr_bear:
+                                    l_score = 85.0 + pump_penalty
+                                elif is_bull and rsi_val <= rsi_bull and stretch_pct >= st_bull and v_ratio >= vr_bull:
+                                    l_score = 78.0 + pump_penalty
+                                elif rsi_val <= 28.0 and stretch_pct >= 1.5 and v_ratio >= 1.2:
+                                    l_score = 62.0 + pump_penalty
+                                else:
+                                    l_score = 20.0 + pump_penalty
+
+                        allow_1h_fallback = (symbol in one_hour_only) or (pct_24h <= -1.5)
+                        if l_score < self.min_score and df_1h is not None and allow_1h_fallback and getattr(curr_time, 'minute', -1) == 0:
+                            prev_1h_ts = curr_time - pd.Timedelta(hours=1)
+                            if prev_1h_ts in df_1h.index:
+                                row_1h = df_1h.loc[prev_1h_ts]
+                                s_1h = float(row_1h['score'])
+                                atr_1h = float(row_1h['atr'])
+                                if s_1h >= self.min_score and not np.isnan(atr_1h) and atr_1h > 0:
+                                    l_score = s_1h
+                                    l_atr = atr_1h
+                                    l_tf = '1h'
+
+                        high_thresh = float(getattr(cfg, 'HIGH_SCORE_THRESHOLD', 85))
+                        fund_ok = True if fund_ffill is None else (float(fund_ffill.iloc[i-1]) <= 0.05)
+                        if l_score >= self.min_score and fund_ok and (btc_bull_aligned is None or is_btc_bull or l_score >= high_thresh):
+                            best_candidates.append((l_score, 'LONG', 'scanner', l_atr, l_tf))
+
+                    # B. Futures Extreme Climax Short (regime-gated against BTC Bull uptrends)
+                    if self.is_futures and self.direction in ('short_only', 'both'):
+                        block_bull = getattr(cfg, 'FUTURES_BLOCK_SHORTS_IN_BULL_BTC', True)
+                        if not (block_bull and btc_bull_aligned is not None and is_btc_bull):
+                            bb_up_val = bb_up_series.iloc[i-1]
                             rsi_val = rsi_series.iloc[i-1]
                             v_ma = vol_ma.iloc[i-1]
                             v_ratio = p_vol / v_ma if (not np.isnan(v_ma) and v_ma > 0) else 1.0
-                            stretch_pct = ((ema21.iloc[i-1] - p_close) / p_close) * 100.0 if p_close > 0 else 0.0
-                            is_bull = p_close >= (ema200.iloc[i-1] * 0.992)
+                            stretch_up = ((p_close - ema21.iloc[i-1]) / p_close) * 100.0 if p_close > 0 else 0.0
+                            req_st_up = 3.8 if interval == '15m' else 4.8
+                            max_sh_pump = float(getattr(cfg, 'FUTURES_SHORT_MAX_24H_PUMP_PCT', 14.0))
+                            lo_24h = float(low.iloc[max(0, i - bars_24h):i].min()) if i >= bars_24h else p_low
+                            pump_lo = ((p_close - lo_24h) / lo_24h * 100.0) if lo_24h > 0 else 0.0
+                            fund_now = 0.0 if fund_ffill is None else float(fund_ffill.iloc[i-1])
+                            if (
+                                not np.isnan(bb_up_val)
+                                and p_close >= bb_up_val
+                                and rsi_val >= 83.0
+                                and stretch_up >= req_st_up
+                                and v_ratio >= 2.2
+                                and -18.0 <= pct_24h <= max_sh_pump
+                                and pump_lo <= (max_sh_pump + 4.0)
+                                and fund_now >= -0.03
+                            ):
+                                s_sc = 86.0 + (3.0 if fund_now >= 0.03 else 0.0)
+                                if s_sc >= self.min_score:
+                                    best_candidates.append((s_sc, 'SHORT', 'scanner', atr_val, interval))
 
-                            if interval == '15m':
-                                rsi_bull, st_bull, vr_bull = 25.0, 2.0, 1.5
-                                rsi_bear, st_bear, vr_bear = 20.0, 3.2, 2.0
-                            else:
-                                rsi_bull, st_bull, vr_bull = 26.0, 2.0, 1.5
-                                rsi_bear, st_bear, vr_bear = 20.0, 4.0, 2.0
+                    # C. 4h Multi-Speed CTA Trend Rider (Breakout LONG / Breakdown SHORT)
+                    if df_4h_cta is not None and curr_time in df_4h_cta.index:
+                        r4 = df_4h_cta.loc[curr_time]
+                        fc4 = float(r4['forecast'])
+                        atr4_v = float(r4['atr4'])
+                        c4_v = float(r4['close'])
+                        min_fc = float(getattr(cfg, 'CTA_MIN_FORECAST', 0.85) or 0.85)
+                        majors = set(getattr(cfg, 'CTA_SPOT_MAJORS', ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'LINKUSDT', 'SUIUSDT', 'AVAXUSDT', 'ADAUSDT']))
+                        spot_ok = self.is_futures or (not getattr(cfg, 'CTA_SPOT_MAJORS_ONLY', True)) or (symbol in majors)
+                        if not np.isnan(fc4) and not np.isnan(atr4_v) and atr4_v > 0 and not np.isnan(r4['hi_chan']):
+                            if spot_ok and (not self.is_futures or self.direction in ('long_only', 'both')):
+                                if (btc_bull_aligned is None or is_btc_bull) and fc4 >= min_fc and c4_v > float(r4['hi_chan']) and c4_v > float(r4['ema200']):
+                                    best_candidates.append((86.0 + min(abs(fc4), 6.0), 'LONG', 'cta_trend', atr4_v, '4h'))
+                            if self.is_futures and self.direction in ('short_only', 'both'):
+                                fund_now = 0.0 if fund_ffill is None else float(fund_ffill.iloc[i-1])
+                                if (btc_bull_aligned is None or not is_btc_bull) and fc4 <= -min_fc and c4_v < float(r4['lo_chan']) and c4_v < float(r4['ema200']) and fund_now >= -0.025:
+                                    best_candidates.append((86.0 + min(abs(fc4), 6.0), 'SHORT', 'cta_trend', atr4_v, '4h'))
 
-                            if rsi_val <= rsi_bear and stretch_pct >= st_bear and v_ratio >= vr_bear:
-                                score = 85.0 + pump_penalty
-                            elif is_bull and rsi_val <= rsi_bull and stretch_pct >= st_bull and v_ratio >= vr_bull:
-                                score = 78.0 + pump_penalty
-                            elif rsi_val <= 28.0 and stretch_pct >= 1.5 and v_ratio >= 1.2:
-                                score = 62.0 + pump_penalty
-                            else:
-                                score = 20.0 + pump_penalty
-
-                    # Dual-Timeframe: at the top of each hour, also check the just-closed 1h candle
-                    # (matching scanner.py: 1h-only symbols always check 1h; altcoins require pct_24h <= -1.5%)
-                    allow_1h_fallback = (symbol in one_hour_only) or (pct_24h <= -1.5)
-                    if score < self.min_score and df_1h is not None and allow_1h_fallback and getattr(curr_time, 'minute', -1) == 0:
-                        prev_1h_ts = curr_time - pd.Timedelta(hours=1)
-                        if prev_1h_ts in df_1h.index:
-                            row_1h = df_1h.loc[prev_1h_ts]
-                            s_1h = float(row_1h['score'])
-                            atr_1h = float(row_1h['atr'])
-                            if s_1h >= self.min_score and not np.isnan(atr_1h) and atr_1h > 0:
-                                score = s_1h
-                                atr_val = atr_1h
-                                entry_tf = '1h'
-
-                    if score < self.min_score:
+                    if not best_candidates:
                         continue
-
-                    if btc_bull_aligned is not None:
-                        high_thresh = float(getattr(cfg, 'HIGH_SCORE_THRESHOLD', 85))
-                        if not bool(btc_bull_aligned.iloc[i]) and score < high_thresh:
-                            continue
+                    best_candidates.sort(key=lambda x: x[0], reverse=True)
+                    score, entry_side, entry_kind, atr_val, entry_tf = best_candidates[0]
                 else:
                     # Hard Block: Doji filter
                     c_range = p_high - p_low
@@ -561,17 +810,24 @@ class StrategyBacktester:
 
             # Enter at next bar's open with entry slippage
             entry_market_price = curr_bar['open']
-            entry_price_net = entry_market_price * (1 + self.slippage_pct)
+            is_short_entry = (entry_side == 'SHORT')
+            entry_price_net = entry_market_price * (1 - self.slippage_pct if is_short_entry else 1 + self.slippage_pct)
 
-            trade_size = min(self.trade_size_usdt, self.capital * 0.95)
-            if trade_size < 11.0:
+            margin_size = min(self.trade_size_usdt, self.capital * (0.92 if self.is_futures else 0.95))
+            notional_size = margin_size * self.leverage
+            if notional_size < 11.0 or margin_size < 5.0:
                 continue
 
-            qty = trade_size / entry_price_net
-            sl, tp, _, _ = compute_stops(cfg, 'scanner', entry_market_price, atr_val)  # same as live
+            qty = notional_size / entry_price_net
+            sl, tp, _, _ = compute_stops(cfg, entry_kind, entry_market_price, atr_val, side=entry_side)  # same as live
 
             position = {
                 'symbol': symbol,
+                'side': entry_side,
+                'kind': entry_kind,
+                'atr': atr_val,
+                'margin_usdt': margin_size,
+                'funding_usdt': 0.0,
                 'entry_time': curr_time,
                 'entry_idx': i,
                 'entry_price': entry_market_price,
@@ -579,8 +835,8 @@ class StrategyBacktester:
                 'qty': qty,
                 'stop_loss': sl,
                 'take_profit': tp,
-                'sl_pct': (entry_market_price - sl) / entry_market_price * 100.0,
-                'tp_pct': (tp - entry_market_price) / entry_market_price * 100.0,
+                'sl_pct': abs(entry_market_price - sl) / entry_market_price * 100.0,
+                'tp_pct': abs(tp - entry_market_price) / entry_market_price * 100.0,
                 'highest': entry_market_price,
                 'lowest': entry_market_price,
                 'score': score,
@@ -598,7 +854,8 @@ class StrategyBacktester:
             last_bar = df.iloc[-1]
             last_time = df.index[-1]
             exit_market_price = last_bar['close']
-            exit_price_net = exit_market_price * (1 - self.slippage_pct)
+            is_short_end = (position.get('side', 'LONG') == 'SHORT')
+            exit_price_net = exit_market_price * (1 + self.slippage_pct if is_short_end else 1 - self.slippage_pct)
 
             trade_val_entry = position['entry_price_net'] * position['qty']
             trade_val_exit = exit_price_net * position['qty']
@@ -606,14 +863,20 @@ class StrategyBacktester:
             fee_entry = trade_val_entry * self.fee_pct
             fee_exit = trade_val_exit * self.fee_pct
             total_fees = fee_entry + fee_exit
+            funding_usdt = float(position.get('funding_usdt', 0.0))
 
-            pnl_usdt = (trade_val_exit - trade_val_entry) - total_fees
-            pnl_pct = (pnl_usdt / trade_val_entry) * 100.0
+            gross_end = (trade_val_entry - trade_val_exit) if is_short_end else (trade_val_exit - trade_val_entry)
+            price_pnl_usdt = gross_end - total_fees
+            pnl_usdt = price_pnl_usdt + funding_usdt
+            margin_used = max(position.get('margin_usdt', trade_val_entry / max(self.leverage, 1.0)), 1e-9)
+            pnl_pct = (pnl_usdt / margin_used) * 100.0
 
-            self.capital += pnl_usdt
+            self.capital += price_pnl_usdt
 
             self.trades.append({
                 'symbol': symbol,
+                'side': position.get('side', 'LONG'),
+                'kind': position.get('kind', 'scanner'),
                 'entry_time': position['entry_time'],
                 'exit_time': last_time,
                 'bars_held': len(df) - 1 - position['entry_idx'],
@@ -622,6 +885,7 @@ class StrategyBacktester:
                 'exit_reason': 'END_OF_DATA',
                 'pnl_usdt': pnl_usdt,
                 'pnl_pct': pnl_pct,
+                'funding_usdt': round(funding_usdt, 4),
                 'highest_reached_pct': (position['highest'] - position['entry_price']) / position['entry_price'] * 100.0,
                 'lowest_reached_pct': (position['lowest'] - position['entry_price']) / position['entry_price'] * 100.0,
                 'score': position['score'],
@@ -819,6 +1083,9 @@ def main():
     parser.add_argument("--min_score", type=float, default=None, help="Entry score threshold (default: MIN_SCORE_TO_TRADE from config.py)")
     parser.add_argument("--baseline", type=int, default=0, help="Also run N random-entry baselines with the same exits/costs")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for the baseline")
+    parser.add_argument("--market", choices=['spot', 'futures'], default=None, help="Market mode: 'spot' or 'futures'")
+    parser.add_argument("--leverage", type=float, default=None, help="Futures leverage (default: FUTURES_LEVERAGE)")
+    parser.add_argument("--cta_trend", action='store_true', help="Enable 4h Multi-Speed CTA Trend Rider alongside Capitulation")
     parser.add_argument("--refresh", action='store_true', help="Re-download data even if cached")
     args = parser.parse_args()
 
@@ -834,11 +1101,16 @@ def main():
                     btc_df = fetch_historical_candles('BTCUSDT', interval=args.interval, days=args.days, refresh=False)
                 except Exception:
                     btc_df = None
-        tester = StrategyBacktester(initial_capital=args.capital, trade_size_usdt=args.trade_size, min_score=args.min_score)
+        tester = StrategyBacktester(
+            initial_capital=args.capital, trade_size_usdt=args.trade_size,
+            min_score=args.min_score, market=args.market, leverage=args.leverage,
+            enable_cta_trend=args.cta_trend if args.cta_trend else None,
+        )
+        fund_s = fetch_historical_funding(args.symbol, days=args.days, refresh=args.refresh) if tester.is_futures else None
         print_config()
         if args.min_score is not None:
             print(f" (using --min_score {args.min_score})")
-        metrics = tester.run(args.symbol, df, interval=args.interval, btc_df=btc_df)
+        metrics = tester.run(args.symbol, df, interval=args.interval, btc_df=btc_df, funding_series=fund_s)
         print_report(args.symbol, metrics)
         if args.baseline > 0 and 'error' not in metrics:
             base = random_baseline(args.symbol, df, tester.trades, args.baseline,

@@ -22,7 +22,7 @@ from typing import Optional, Set, Dict
 
 log = logging.getLogger(__name__)
 
-NON_RETRYABLE_CODES = {-1002, -2015, -2014, -2008, -2010, -1013, -2022, -4164, -5022}
+NON_RETRYABLE_CODES = {-1002, -2015, -2014, -2008, -2010, -2019, -2021, -1013, -2022, -4120, -4164, -5022}
 TERMINAL_ORDER_STATUSES = ('FILLED', 'CANCELED', 'EXPIRED', 'REJECTED', 'EXPIRED_IN_MATCH')
 NON_TERMINAL_ORDER_STATUSES = ('NEW', 'PENDING_NEW', 'PARTIALLY_FILLED')
 
@@ -793,6 +793,20 @@ class BinanceConnector:
             return False
         return True
 
+    def is_affordable_entry_notional(self, symbol: str, notional_usdt: float, ref_price: float = 0.0) -> bool:
+        """Return True if `notional_usdt` can buy at least `minQty` and `minNotional` of `symbol`."""
+        if notional_usdt <= 0:
+            return False
+        min_notional = self._get_min_notional(symbol)
+        if notional_usdt < min_notional:
+            return False
+        if ref_price > 0:
+            raw_qty = notional_usdt / ref_price
+            rounded = self._round_lot(symbol, raw_qty)
+            if rounded <= 0 or rounded < self._get_min_qty(symbol) or (rounded * ref_price) < min_notional:
+                return False
+        return True
+
     def market_buy(self, symbol, quantity=0, usdt_amount=0, client_oid: str = None, on_oid_update=None):
         """Place a buy order (attempts short post-only LIMIT_MAKER bid chase first when enabled, then Market fallback)."""
         self._last_order_unsent = False
@@ -1480,9 +1494,10 @@ class BinanceFuturesConnector(BinanceConnector):
         except Exception as e:
             log.debug(f"[FUTURES] Position mode check skipped: {e}")
 
-    def ensure_symbol_setup(self, symbol: str) -> bool:
-        """Set ISOLATED margin type and configured FUTURES_LEVERAGE for `symbol` (cached once confirmed)."""
-        lev = max(1, min(int(getattr(self.cfg, 'FUTURES_LEVERAGE', 2) or 2), 10))
+    def ensure_symbol_setup(self, symbol: str, leverage: int = None) -> bool:
+        """Set ISOLATED margin type and target leverage for `symbol` (cached once confirmed)."""
+        raw_lev = leverage if leverage is not None else getattr(self.cfg, 'FUTURES_LEVERAGE', 2)
+        lev = max(1, min(int(raw_lev or 2), 10))
         mtype = str(getattr(self.cfg, 'FUTURES_MARGIN_TYPE', 'ISOLATED') or 'ISOLATED').upper()
         if mtype not in ('ISOLATED', 'CROSSED'):
             mtype = 'ISOLATED'
@@ -1587,6 +1602,50 @@ class BinanceFuturesConnector(BinanceConnector):
         if px > 0:
             self._last_prices[symbol] = px
         return px
+
+    def get_mark_price(self, symbol):
+        """Return USD-M Futures MARK_PRICE (used by exchange conditional stops to ignore LAST_PRICE scam-wicks)."""
+        if hasattr(self.client, 'futures_mark_price'):
+            try:
+                mp = self._retry(self.client.futures_mark_price, symbol=symbol)
+                if isinstance(mp, dict):
+                    px = float(mp.get('markPrice', 0) or 0)
+                    if px > 0:
+                        self._last_prices[symbol] = px
+                        return px
+            except (NotImplementedError, AttributeError, TypeError):
+                pass
+        return self.get_price(symbol)
+
+    def is_sellable_qty(self, symbol: str, quantity: float, ref_price: float = 0.0) -> bool:
+        """On USD-M Futures, reduceOnly closes are exempt from MIN_NOTIONAL; any lot >= minQty must be closed."""
+        rounded = self._round_lot(symbol, quantity)
+        if rounded <= 0:
+            return False
+        return rounded >= self._get_min_qty(symbol)
+
+    def get_funding_fee_since(self, symbol: str, since_ms: int) -> float:
+        """Sum realized USDT FUNDING_FEE income on `symbol` since `since_ms` (0.0 if unavailable)."""
+        if not hasattr(self.client, 'futures_income_history'):
+            return 0.0
+        try:
+            rows = self._retry(
+                self.client.futures_income_history,
+                symbol=symbol,
+                incomeType='FUNDING_FEE',
+                startTime=max(0, int(since_ms)),
+                limit=100,
+            )
+            if not isinstance(rows, list):
+                return 0.0
+            tot = 0.0
+            for r in rows:
+                if str(r.get('asset', 'USDT')).upper() == 'USDT':
+                    tot += float(r.get('income', 0.0) or 0.0)
+            return round(tot, 6)
+        except Exception as e:
+            log.debug(f"[FUTURES FUNDING] Income lookup skipped for {symbol}: {e}")
+            return 0.0
 
     def get_spread_pct(self, symbol):
         try:
@@ -1824,6 +1883,7 @@ class BinanceFuturesConnector(BinanceConnector):
         notional_usdt: float = 0.0,
         client_oid: str = None,
         on_oid_update=None,
+        leverage: int = None,
     ):
         """Open a LONG (BUY) or SHORT (SELL) USD-M Futures position with ISOLATED margin and optional GTX post-only chase."""
         self._last_order_unsent = False
@@ -1837,7 +1897,7 @@ class BinanceFuturesConnector(BinanceConnector):
             self._last_order_unsent = True
             return None
 
-        if not self.ensure_symbol_setup(symbol):
+        if not self.ensure_symbol_setup(symbol, leverage=leverage):
             self._last_order_unsent = True
             return None
 
@@ -2082,9 +2142,14 @@ class BinanceFuturesConnector(BinanceConnector):
                 return True
             log.warning(f"Failed cancelling Futures algoOpenOrders for {symbol}: {e}")
             return False
+        except RuntimeError as e:
+            if 'Unexpected' in str(e):
+                return True
+            log.warning(f"Failed cancelling Futures algoOpenOrders for {symbol}: {e}")
+            return False
         except Exception as e:
-            log.debug(f"algoOpenOrders cancel skipped for {symbol}: {e}")
-            return True
+            log.warning(f"Failed cancelling Futures algoOpenOrders for {symbol}: {e}")
+            return False
 
     def cancel_open_orders(self, symbol):
         ok_std = True
@@ -2101,19 +2166,51 @@ class BinanceFuturesConnector(BinanceConnector):
         ok_algo = self._cancel_algo_open_orders(symbol)
         return ok_std and ok_algo
 
-    def get_open_orders(self, symbol):
-        try:
-            return self._retry(self.client.futures_get_open_orders, symbol=symbol)
-        except Exception as e:
-            log.warning(f"Failed to get Futures open orders for {symbol}: {e}")
+    def _get_open_algo_orders_strict(self, symbol: str):
+        """Query `GET /fapi/v1/openAlgoOrders` so conditional SL/TP orders are visible to OCO sync."""
+        if not hasattr(self.client, '_request_futures_api'):
             return []
+        try:
+            res = self._retry(
+                self.client._request_futures_api,
+                'get',
+                'openAlgoOrders',
+                True,
+                data={'symbol': symbol},
+            )
+            if isinstance(res, list):
+                return res
+            if isinstance(res, dict):
+                return list(res.get('orders') or [])
+            return []
+        except BinanceAPIException as e:
+            if getattr(e, 'status_code', None) == 404 or getattr(e, 'code', None) in (-2013,):
+                return []
+            log.warning(f"Failed to get Futures openAlgoOrders for {symbol}: {e}")
+            return None
+        except RuntimeError as e:
+            if 'Unexpected' in str(e):
+                return []
+            log.warning(f"Failed to get Futures openAlgoOrders for {symbol}: {e}")
+            return None
+        except Exception as e:
+            log.warning(f"Failed to get Futures openAlgoOrders for {symbol}: {e}")
+            return None
+
+    def get_open_orders(self, symbol):
+        orders = self.get_open_orders_strict(symbol)
+        return orders if orders is not None else []
 
     def get_open_orders_strict(self, symbol):
         try:
-            return self._retry(self.client.futures_get_open_orders, symbol=symbol)
+            std_orders = self._retry(self.client.futures_get_open_orders, symbol=symbol)
         except Exception as e:
             log.warning(f"Failed to get Futures open orders for {symbol}: {e}")
             return None
+        algo_orders = self._get_open_algo_orders_strict(symbol)
+        if algo_orders is None:
+            return None
+        return list(std_orders or []) + list(algo_orders or [])
 
     def _create_algo_conditional(self, symbol: str, side: str, order_type: str, trigger_price_str: str):
         """Submit conditional order via Binance's dedicated `POST /fapi/v1/algoOrder` endpoint."""
@@ -2138,7 +2235,7 @@ class BinanceFuturesConnector(BinanceConnector):
         """Place exchange-native MARK_PRICE STOP_MARKET + TAKE_PROFIT_MARKET protective bracket on USD-M Futures.
 
         Uses Binance's current `POST /fapi/v1/algoOrder` Algo Conditional Service first, with automatic
-        fallback to legacy `futures_create_order` (`/fapi/v1/order`) for older endpoints/test doubles.
+        fallback to legacy `futures_create_order` (`/fapi/v1/order`) ONLY when `algoOrder` is unsupported (404).
         """
         self._last_oco_filter_rejected = False
         side_norm = str(side or 'LONG').upper()
@@ -2173,10 +2270,12 @@ class BinanceFuturesConnector(BinanceConnector):
             except BinanceAPIException as e:
                 if sl_algo is not None:
                     self._cancel_algo_open_orders(symbol)
-                if getattr(e, 'code', None) == -1013:
+                code = getattr(e, 'code', None)
+                if code == -1013:
                     self._last_oco_filter_rejected = True
                     return None
-                if getattr(e, 'status_code', None) not in (404, 400):
+                # Do NOT fall through to deprecated /fapi/v1/order (-4120) on real trigger/margin rejections (e.g. -2021)
+                if getattr(e, 'status_code', None) != 404:
                     log.warning(f"[FUTURES ALGO BRACKET FAILED] {symbol}: {e}")
                     return None
             except Exception as e:
@@ -2229,9 +2328,14 @@ class BinanceFuturesConnector(BinanceConnector):
             return None
 
     def _reconcile_algo_bracket(self, symbol: str, order_list_id: str, id_parts: list) -> dict:
-        """Reconcile an `ALGO:sl_aid:tp_aid` conditional bracket via `GET /fapi/v1/algoOrder`."""
+        """Reconcile an `ALGO:sl_aid:tp_aid` conditional bracket via `GET /fapi/v1/algoOrder`.
+
+        Strictly verifies that any triggered child `actualOrderId` executed `qty > 0` before ever reporting
+        `FILLED` (preventing rejected/expired triggers or transient API errors from orphaning live positions).
+        """
         legs = []
         had_api_ok = False
+        had_lookup_error = False
         for pid in id_parts:
             try:
                 aid_int = int(pid)
@@ -2252,8 +2356,10 @@ class BinanceFuturesConnector(BinanceConnector):
                 if getattr(e, 'code', None) == -2013:
                     had_api_ok = True
                 else:
+                    had_lookup_error = True
                     log.warning(f"Failed querying Futures algoOrder {aid_int} on {symbol}: {e}")
             except Exception as e:
+                had_lookup_error = True
                 log.warning(f"Failed querying Futures algoOrder {aid_int} on {symbol}: {e}")
 
         if not had_api_ok and not legs:
@@ -2261,18 +2367,22 @@ class BinanceFuturesConnector(BinanceConnector):
         if not legs:
             return {'status': 'NOT_FOUND', 'order_list_id': order_list_id, 'qty': 0.0}
 
+        if any(str(o.get('algoStatus', '')).upper() == 'TRIGGERING' for o in legs):
+            return {'status': 'OPEN', 'order_list_id': order_list_id, 'qty': 0.0}
+
         triggered = [
             o for o in legs
             if str(o.get('algoStatus', '')).upper() in ('TRIGGERED', 'FINISHED', 'FILLED')
         ]
-        if triggered:
-            if any(str(o.get('algoStatus', '')).upper() == 'NEW' for o in legs):
-                self._cancel_algo_open_orders(symbol)
-            winner = max(triggered, key=lambda o: int(o.get('updateTime') or o.get('origTime') or 0))
-            actual_oid = winner.get('actualOrderId')
+        verified_fills = []
+        child_lookup_failed = False
+
+        for cand in triggered:
+            actual_oid = cand.get('actualOrderId')
             exec_qty = 0.0
-            avg_px = float(winner.get('actualPrice') or winner.get('triggerPrice') or 0.0)
-            ts = int(winner.get('updateTime') or winner.get('origTime') or 0)
+            avg_px = float(cand.get('actualPrice') or cand.get('triggerPrice') or 0.0)
+            ts = int(cand.get('updateTime') or cand.get('origTime') or 0)
+
             if actual_oid and str(actual_oid).strip() and hasattr(self.client, 'futures_get_order'):
                 try:
                     real_ord = self._retry(self.client.futures_get_order, symbol=symbol, orderId=int(actual_oid))
@@ -2285,19 +2395,35 @@ class BinanceFuturesConnector(BinanceConnector):
                         if px_r > 0:
                             avg_px = px_r
                         ts = int(real_ord.get('updateTime') or ts or 0)
+                    else:
+                        child_lookup_failed = True
                 except Exception as e:
+                    child_lookup_failed = True
                     log.warning(f"Failed fetching actualOrderId {actual_oid} on {symbol}: {e}")
-            if exec_qty <= 0:
-                exec_qty = float(winner.get('quantity') or 0.0)
-            return {
-                'status': 'FILLED',
-                'price': avg_px,
-                'qty': exec_qty if exec_qty > 0 else None,
-                'type': winner.get('orderType') or winner.get('type'),
-                'order_id': actual_oid or winner.get('algoId'),
-                'order_list_id': order_list_id,
-                'time': ts / 1000.0 if ts > 0 else None,
-            }
+            else:
+                exec_qty = float(cand.get('executedQty') or cand.get('actualQty') or cand.get('quantity') or 0.0)
+
+            if exec_qty > 0 and avg_px > 0:
+                verified_fills.append({
+                    'status': 'FILLED',
+                    'price': avg_px,
+                    'qty': exec_qty,
+                    'type': cand.get('orderType') or cand.get('type'),
+                    'order_id': actual_oid or cand.get('algoId'),
+                    'order_list_id': order_list_id,
+                    'time': ts / 1000.0 if ts > 0 else None,
+                    '_sort_ts': ts,
+                })
+
+        if verified_fills:
+            if any(str(o.get('algoStatus', '')).upper() == 'NEW' for o in legs):
+                self._cancel_algo_open_orders(symbol)
+            best_fill = max(verified_fills, key=lambda x: x['_sort_ts'])
+            best_fill.pop('_sort_ts', None)
+            return best_fill
+
+        if child_lookup_failed or had_lookup_error:
+            return {'status': 'UNKNOWN', 'order_list_id': order_list_id}
 
         if any(str(o.get('algoStatus', '')).upper() == 'NEW' for o in legs):
             return {'status': 'OPEN', 'order_list_id': order_list_id, 'qty': 0.0}

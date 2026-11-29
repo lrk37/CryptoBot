@@ -33,7 +33,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from backtest import fetch_historical_candles, StrategyBacktester, random_baseline
+from backtest import fetch_historical_candles, fetch_historical_funding, StrategyBacktester, random_baseline
 import config as cfg
 
 # ──────────────────────────────────────────────────────────────
@@ -407,22 +407,26 @@ def simulate_portfolio(all_trades: list, initial_capital: float = 1000.0,
         def _bar_low_close(pos_dict, at_ts):
             sym = pos_dict.get('symbol')
             entry_px = float(pos_dict.get('entry_price') or 0.0)
+            is_sh = str(pos_dict.get('side', 'LONG')).upper() == 'SHORT'
             sym_df = symbol_dfs.get(sym) if sym else None
             if sym_df is not None and entry_px > 0 and at_ts in sym_df.index:
                 row = sym_df.loc[at_ts]
                 if isinstance(row, pd.DataFrame):
                     row = row.iloc[0]
                 bar_low = float(row['low'])
+                bar_high = float(row['high'])
                 bar_close = float(row['close'])
                 last_close[sym] = bar_close
-                low_factor = bar_low / entry_px
+                adverse_factor = max(0.0, 2.0 - (bar_high / entry_px)) if is_sh else (bar_low / entry_px)
+                close_factor = max(0.0, 2.0 - (bar_close / entry_px)) if is_sh else (bar_close / entry_px)
                 pid = id(pos_dict)
                 prev_min = min_seen_factor.get(pid)
-                min_seen_factor[pid] = low_factor if prev_min is None else min(prev_min, low_factor)
-                return trade_size_usdt * low_factor, trade_size_usdt * (bar_close / entry_px)
+                min_seen_factor[pid] = adverse_factor if prev_min is None else min(prev_min, adverse_factor)
+                return trade_size_usdt * adverse_factor, trade_size_usdt * close_factor
             if entry_px > 0 and sym in last_close and last_close[sym] > 0:
                 px = last_close[sym]
-                val = trade_size_usdt * (px / entry_px)
+                cf = max(0.0, 2.0 - (px / entry_px)) if is_sh else (px / entry_px)
+                val = trade_size_usdt * cf
                 return val, val
             return trade_size_usdt, trade_size_usdt
 
@@ -567,8 +571,15 @@ def run_basket(args):
             continue
 
         symbol_dfs[sym] = df
-        bt = StrategyBacktester(initial_capital=cap, trade_size_usdt=tsize, min_score=mscore)
-        m  = bt.run(sym, df, interval=interval, btc_df=btc_df)
+        mkt_mode = getattr(args, 'market', None)
+        lev_val = getattr(args, 'leverage', None)
+        cta_on = True if getattr(args, 'cta_trend', False) else None
+        bt = StrategyBacktester(
+            initial_capital=cap, trade_size_usdt=tsize, min_score=mscore,
+            market=mkt_mode, leverage=lev_val, enable_cta_trend=cta_on,
+        )
+        fund_s = fetch_historical_funding(sym, days=days, refresh=refresh) if bt.is_futures else None
+        m  = bt.run(sym, df, interval=interval, btc_df=btc_df, funding_series=fund_s)
 
         # Random baseline comparison
         beat_str = ''
@@ -1007,6 +1018,12 @@ def main():
                         help='Trade size per order in USDT (default: 100)')
     shared.add_argument('--min_score', type=float, default=None,
                         help='Entry score threshold (default: from config.py)')
+    shared.add_argument('--market', choices=['spot', 'futures'], default=None,
+                        help="Market mode: 'spot' or 'futures'")
+    shared.add_argument('--leverage', type=float, default=None,
+                        help='Futures leverage (default: FUTURES_LEVERAGE)')
+    shared.add_argument('--cta_trend', action='store_true',
+                        help='Enable 4h Multi-Speed CTA Trend Rider alongside Capitulation')
     shared.add_argument('--refresh', action='store_true',
                         help='Re-download data even if cached')
 

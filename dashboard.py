@@ -212,9 +212,17 @@ def collect_dashboard_state(base_dir: str = ".") -> dict:
     halt_until = float(loss_state.get("halt_until", 0) or 0)
     loss_halt_rem = max(0, int(halt_until - now)) if halt_until > now else 0
 
+    is_fut = str(getattr(cfg, "TRADING_MARKET", "spot") or "spot").lower() == "futures"
+    is_test = bool(getattr(cfg, "USE_TESTNET", False))
+    lev_cfg = int(getattr(cfg, "FUTURES_LEVERAGE", 2) or 2)
+    if is_fut:
+        mode_str = f"FUTURES TESTNET ({lev_cfg}x)" if is_test else f"LIVE FUTURES ({lev_cfg}x)"
+    else:
+        mode_str = "TESTNET" if is_test else "LIVE SPOT"
+
     return {
         "server_time_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-        "mode": "TESTNET" if getattr(cfg, "USE_TESTNET", False) else "LIVE SPOT",
+        "mode": mode_str,
         "config": {
             "max_trade_usdt": getattr(cfg, "MAX_TRADE_USDT", 20),
             "max_sl_pct": getattr(cfg, "SCANNER_MAX_STOP_LOSS_PCT", 5.0),
@@ -536,7 +544,7 @@ async function refreshState() {
     document.getElementById('clock').textContent = d.server_time_utc;
     const mb = document.getElementById('mode-badge');
     mb.textContent = d.mode;
-    mb.className = 'badge ' + (d.mode === 'LIVE SPOT' ? 'badge-live' : 'badge-test');
+    mb.className = 'badge ' + (String(d.mode || '').startsWith('LIVE') ? 'badge-live' : 'badge-test');
     document.getElementById('cfg-pill').textContent = `Max Trade: $${d.config.max_trade_usdt} | Max SL: ${d.config.max_sl_pct}% | Daily SL: ${d.config.max_daily_loss_pct}% | Peak DD: ${d.config.max_total_dd_pct}%`;
 
     const peak = d.account.peak_bal ? `$${Number(d.account.peak_bal).toFixed(2)}` : 'Tracking';

@@ -274,12 +274,32 @@ class ScannerEngine:
                             del self._symbol_cooldowns[symbol]
                             expired_removed = True
 
-                # 1. Enforce BTC Market Regime: in BEARISH regime, only allow Extreme Capitulation (>= high_thresh)
-                if btc_status == "BEARISH" and not (
-                    getattr(cfg, 'STRATEGY_MODE', 'capitulation') == 'capitulation' and score >= high_thresh
-                ):
-                    log.info(f"[SCANNER ENGINE] BTC regime BEARISH - skipping entry for {symbol} (score {score:.0f})")
-                    continue
+                cand_type = str(getattr(res, 'candidate_type', 'standard') or 'standard')
+                cand_side = str(getattr(res, 'side', 'LONG') or 'LONG').upper()
+
+                # 1a. CTA 4h Trend Regime Gate: LONG requires BULLISH BTC; SHORT requires BEARISH BTC
+                if cand_type == 'cta_trend':
+                    if cand_side == 'LONG' and btc_status != 'BULLISH':
+                        log.info(f"[SCANNER ENGINE] BTC regime {btc_status} - skipping CTA LONG trend for {symbol}")
+                        continue
+                    if cand_side == 'SHORT' and btc_status != 'BEARISH':
+                        log.info(f"[SCANNER ENGINE] BTC regime {btc_status} - skipping CTA SHORT trend for {symbol}")
+                        continue
+                else:
+                    # 1b. Block counter-trend Extreme Climax SHORTs during confirmed BTC Bull uptrends
+                    if cand_side == 'SHORT' and btc_status == 'BULLISH' and getattr(cfg, 'FUTURES_BLOCK_SHORTS_IN_BULL_BTC', True):
+                        log.info(f"[SCANNER ENGINE] BTC regime BULLISH - skipping counter-trend SHORT for {symbol} (score {score:.0f})")
+                        continue
+                    # 1b2. On Futures, block counter-trend LONG knife-catches during confirmed BTC Bear downtrends (let SHORT engine work!)
+                    if self._is_futures() and cand_side == 'LONG' and btc_status == 'BEARISH' and getattr(cfg, 'FUTURES_BLOCK_LONGS_IN_BEAR_BTC', True):
+                        log.info(f"[SCANNER ENGINE] BTC regime BEARISH on Futures - skipping counter-trend LONG for {symbol} (score {score:.0f})")
+                        continue
+                    # 1c. In BEARISH BTC regime, only allow Extreme Capitulation (>= high_thresh)
+                    if btc_status == "BEARISH" and not (
+                        getattr(cfg, 'STRATEGY_MODE', 'capitulation') == 'capitulation' and score >= high_thresh
+                    ):
+                        log.info(f"[SCANNER ENGINE] BTC regime BEARISH - skipping entry for {symbol} (score {score:.0f})")
+                        continue
 
                 if self._is_signal_stale(res):
                     continue
@@ -372,15 +392,25 @@ class ScannerEngine:
             or str(getattr(cfg, 'TRADING_MARKET', 'spot') or 'spot').lower() == 'futures'
         )
 
-    def _call_entry_order(self, symbol: str, side: str, usdt_amount: float = 0.0, client_oid: str = None, on_oid_update=None):
+    def _call_entry_order(
+        self, symbol: str, side: str, usdt_amount: float = 0.0,
+        client_oid: str = None, on_oid_update=None, leverage: int = None,
+    ):
         side_norm = str(side or 'LONG').upper()
         if self._is_futures() and hasattr(self.exchange, 'open_futures_position'):
-            lev = max(1, min(int(getattr(cfg, 'FUTURES_LEVERAGE', 2) or 2), 10))
+            raw_lev = leverage if leverage is not None else getattr(cfg, 'FUTURES_LEVERAGE', 2)
+            lev = max(1, min(int(raw_lev or 2), 10))
             notional = usdt_amount * lev
-            return self.exchange.open_futures_position(
-                symbol, side=side_norm, notional_usdt=notional,
-                client_oid=client_oid, on_oid_update=on_oid_update,
-            )
+            try:
+                return self.exchange.open_futures_position(
+                    symbol, side=side_norm, notional_usdt=notional,
+                    client_oid=client_oid, on_oid_update=on_oid_update, leverage=lev,
+                )
+            except TypeError:
+                return self.exchange.open_futures_position(
+                    symbol, side=side_norm, notional_usdt=notional,
+                    client_oid=client_oid, on_oid_update=on_oid_update,
+                )
         if on_oid_update is not None:
             try:
                 return self._call_market_buy(symbol, usdt_amount=usdt_amount, client_oid=client_oid, on_oid_update=on_oid_update)
@@ -528,6 +558,12 @@ class ScannerEngine:
         entry_ts = (float(tx_ms) / 1000.0) if tx_ms else None
 
         details = dict(meta.get('scan_details') or {})
+        cand_type = str(meta.get('candidate_type') or details.get('candidate_type') or 'standard')
+        pos_kind = 'cta_trend' if cand_type == 'cta_trend' else 'scanner'
+        if meta.get('atr'):
+            details.setdefault('atr', float(meta.get('atr') or 0.0))
+        if cand_type != 'standard':
+            details['candidate_type'] = cand_type
         side = str(meta.get('side') or details.get('side') or 'LONG').upper()
         if side not in ('LONG', 'SHORT'):
             side = 'LONG'
@@ -543,7 +579,7 @@ class ScannerEngine:
                 symbol=symbol,
                 entry_price=fill_price,
                 quantity=exec_qty,
-                kind="scanner",
+                kind=pos_kind,
                 atr_value=float(meta.get('atr') or 0.0),
                 entry_reason=str(meta.get('reason') or "SCANNER"),
                 entry_score=float(meta.get('score') or 0.0),
@@ -556,7 +592,7 @@ class ScannerEngine:
                 symbol=symbol,
                 entry_price=fill_price,
                 quantity=exec_qty,
-                kind="scanner",
+                kind=pos_kind,
                 atr_value=float(meta.get('atr') or 0.0),
                 entry_reason=str(meta.get('reason') or "SCANNER"),
                 entry_score=float(meta.get('score') or 0.0),
@@ -584,7 +620,8 @@ class ScannerEngine:
         max_hold_h = getattr(cfg, 'MAX_SCANNER_HOLD_HOURS', 8)
         target_pos = pos or self.risk_mgr.get_position(symbol)
         if target_pos:
-            side_label = f"{side} {int(getattr(cfg, 'FUTURES_LEVERAGE', 2) or 2)}x" if self._is_futures() else "BUY"
+            used_lev = int(meta.get('leverage') or getattr(cfg, 'FUTURES_LEVERAGE', 2) or 2)
+            side_label = f"{side} {used_lev}x" if self._is_futures() else "BUY"
             self.notifier.trade_opened(
                 symbol, side_label, fill_price, exec_qty, target_pos.stop_loss, target_pos.take_profit,
                 timeframe=tf, max_hold_hours=max_hold_h, open_time=target_pos.open_time
@@ -657,35 +694,76 @@ class ScannerEngine:
         if side not in ('LONG', 'SHORT'):
             side = 'LONG'
         is_fut = self._is_futures()
-        lev = max(1, min(int(getattr(cfg, 'FUTURES_LEVERAGE', 2) or 2), 10)) if is_fut else 1
+        is_aplus = bool(getattr(res, 'is_aplus', False)) and bool(getattr(cfg, 'ENABLE_CONVICTION_SIZING', True))
+        base_lev = max(1, min(int(getattr(cfg, 'FUTURES_LEVERAGE', 2) or 2), 10))
+        aplus_lev = max(base_lev, min(int(getattr(cfg, 'FUTURES_APLUS_LEVERAGE', 5) or 5), 10))
+        lev = (aplus_lev if is_aplus else base_lev) if is_fut else 1
 
         bal = self.exchange.get_usdt_balance()
         max_usdt = float(getattr(cfg, 'MAX_TRADE_USDT', 20.0) or 0.0)
-        # F-18: Use SCANNER_TRADE_PCT config instead of hardcoded 0.99; MAX_TRADE_USDT<=0 auto-scales with balance
-        trade_pct = float(getattr(cfg, 'SCANNER_TRADE_PCT', 99)) / 100.0
+        max_open = max(1, int(getattr(cfg, 'MAX_OPEN_TRADES', 1) or 1))
+        # F-18: Use SCANNER_TRADE_PCT config instead of hardcoded 0.99; MAX_TRADE_USDT<=0 auto-scales across slots
+        raw_trade_pct = float(getattr(cfg, 'SCANNER_TRADE_PCT', 99)) / 100.0
+        # Reserve >=8% free margin headroom on Futures to avoid -2019 rejection on mark-to-book + taker fee reserve
+        avail_cap_pct = min(raw_trade_pct, 0.92) if is_fut else raw_trade_pct
+        total_equity = bal
+        if hasattr(self.exchange, 'get_portfolio_value') and (self.risk_mgr.open_count() > 0 or is_fut):
+            try:
+                pos_syms = self.risk_mgr.all_position_symbols()
+                pos_qty = {s: self.risk_mgr.get_position(s).quantity for s in pos_syms if self.risk_mgr.get_position(s)}
+                pv = float(self.exchange.get_portfolio_value(symbols=pos_syms, quantities=pos_qty) or 0.0)
+                if pv > 0:
+                    total_equity = pv
+            except Exception:
+                total_equity = bal
+
         if max_usdt <= 0:
-            usdt_amount = bal * trade_pct
+            if max_open > 1:
+                slot_budget = (total_equity * avail_cap_pct) / max_open
+                usdt_amount = min(bal * avail_cap_pct, slot_budget)
+            else:
+                usdt_amount = bal * avail_cap_pct
         else:
-            usable_bal = bal * trade_pct if bal < max_usdt else max_usdt
+            usable_bal = bal * avail_cap_pct
             usdt_amount = min(usable_bal, max_usdt)
         min_notional = getattr(cfg, 'MIN_NOTIONAL_USDT', 11.0)
         min_margin = (min_notional / lev) if is_fut else min_notional
 
         if getattr(cfg, 'USE_RISK_BASED_SIZING', False) and price > 0 and usdt_amount >= min_margin:
             from risk_manager import compute_stops
-            sl_px, _, _, _ = compute_stops(cfg, 'scanner', price, float(getattr(res, 'atr', 0.0) or 0.0), side=side)
+            setup_kind = str(getattr(res, 'candidate_type', 'scanner') or 'scanner')
+            rk_kind = 'cta_trend' if setup_kind == 'cta_trend' else 'scanner'
+            sl_px, _, _, _ = compute_stops(cfg, rk_kind, price, float(getattr(res, 'atr', 0.0) or 0.0), side=side)
             sl_dist_pct = (abs(price - sl_px) / price) * 100.0 * lev if price > 0 else 0.0
-            risk_pct = float(getattr(cfg, 'MAX_RISK_PER_TRADE_PCT', 2.5) or 2.5)
+            if rk_kind == 'cta_trend':
+                if is_fut and is_aplus:
+                    risk_pct = float(getattr(cfg, 'CTA_APLUS_RISK_PCT', 4.8) or 4.8)
+                else:
+                    risk_pct = float(getattr(cfg, 'CTA_RISK_PER_TRADE_PCT', 3.5) or 3.5)
+            else:
+                if is_fut and is_aplus:
+                    risk_pct = float(getattr(cfg, 'SCANNER_APLUS_RISK_PCT', 4.2) or 4.2)
+                else:
+                    risk_pct = float(getattr(cfg, 'MAX_RISK_PER_TRADE_PCT', 2.5) or 2.5)
             if sl_dist_pct > 0 and risk_pct > 0:
-                risk_budget_usdt = usdt_amount * (risk_pct / 100.0)
+                equity_ref = total_equity if max_usdt <= 0 else usdt_amount
+                risk_budget_usdt = equity_ref * (risk_pct / 100.0)
                 risk_sized_usdt = risk_budget_usdt / (sl_dist_pct / 100.0)
                 usdt_amount = max(min_margin, min(usdt_amount, risk_sized_usdt))
+
+        if hasattr(self.exchange, 'is_affordable_entry_notional'):
+            if not self.exchange.is_affordable_entry_notional(symbol, usdt_amount * lev, ref_price=price):
+                log.warning(
+                    f"[ENTRY SKIPPED] {symbol}: notional ${usdt_amount * lev:.2f} below exchange minQty/minNotional at {price:.6g}"
+                )
+                return False
 
         if (usdt_amount * lev) < min_notional or usdt_amount < 1.0:
             log.warning(f"[ENTRY FAILED] Insufficient balance for {symbol}: ${usdt_amount:.2f} (notional ${usdt_amount * lev:.2f})")
             return False
 
         tf = getattr(res, 'timeframe', getattr(cfg, 'SCANNER_INTERVAL', '15m'))
+        cand_type = str(getattr(res, 'candidate_type', 'standard') or 'standard')
         scan_details = {
             'raw_score': res.raw_score,
             'pump_penalty': res.pump_penalty,
@@ -700,15 +778,22 @@ class ScannerEngine:
             'bid_ask_ratio': res.bid_ask_ratio,
             'timeframe': tf,
             'side': side,
+            'candidate_type': cand_type,
+            'atr': res.atr,
+            'is_aplus': is_aplus,
+            'leverage': lev,
         }
         meta = {
             'symbol': symbol,
             'side': side,
+            'candidate_type': cand_type,
             'price': price,
             'atr': res.atr,
             'score': res.score,
             'reason': res.reason,
             'timeframe': tf,
+            'leverage': lev,
+            'is_aplus': is_aplus,
             'scan_details': scan_details,
             'created_at': time.time(),
         }
@@ -754,10 +839,16 @@ class ScannerEngine:
             try:
                 order = self._call_entry_order(
                     symbol, side=side, usdt_amount=usdt_amount, client_oid=buy_oid,
-                    on_oid_update=_rotate_buy_oid if buy_oid else None,
+                    on_oid_update=_rotate_buy_oid if buy_oid else None, leverage=lev,
                 )
             except TypeError:
-                order = self._call_entry_order(symbol, side=side, usdt_amount=usdt_amount, client_oid=buy_oid)
+                try:
+                    order = self._call_entry_order(
+                        symbol, side=side, usdt_amount=usdt_amount, client_oid=buy_oid,
+                        on_oid_update=_rotate_buy_oid if buy_oid else None,
+                    )
+                except TypeError:
+                    order = self._call_entry_order(symbol, side=side, usdt_amount=usdt_amount, client_oid=buy_oid)
 
             with self._order_reconcile_lock:
                 if not order:
@@ -847,12 +938,15 @@ class ScannerEngine:
 
         Returns one of: 'FULL_CLOSED', 'FULL_DEFERRED', 'PARTIAL_CLOSED', 'PARTIAL_DEFERRED', 'NO_FILL'.
         """
-        fill_qty = (
-            float(fill['qty'])
-            if fill and 'qty' in fill and fill['qty'] is not None
-            else (pos.quantity if fill else 0.0)
-        )
-        if not fill or fill_qty <= 0:
+        if not fill:
+            return 'NO_FILL'
+        if 'qty' in fill:
+            if fill['qty'] is None:
+                return 'NO_FILL'
+            fill_qty = float(fill['qty'] or 0.0)
+        else:
+            fill_qty = pos.quantity
+        if fill_qty <= 0:
             return 'NO_FILL'
 
         exit_px = float(fill['price'])
@@ -894,12 +988,18 @@ class ScannerEngine:
             )
 
         log.info(f"[EXCHANGE FILL] {symbol} OCO leg filled ({reason}) qty={fill_qty} at {exit_px:.6f}")
+        funding_usdt = 0.0
+        if self._is_futures() and hasattr(self.exchange, 'get_funding_fee_since'):
+            funding_usdt = float(self.exchange.get_funding_fee_since(symbol, int(pos.open_time * 1000)) or 0.0)
+            if pos.details is not None:
+                pos.details['funding_usdt'] = funding_usdt
         fees_pct = float(getattr(cfg, 'ROUND_TRIP_FEE_PCT', 0.2) or 0.0)
         gross_pnl_pct = pos.pnl_pct(exit_px)
         gross_pnl_usdt = ((pos.entry_price - exit_px) if is_short_pos else (exit_px - pos.entry_price)) * fill_qty
         est_fee_usdt = (pos.entry_price * fill_qty + exit_px * fill_qty) * (fees_pct / 200.0)
-        pnl_pct = gross_pnl_pct - fees_pct
-        pnl_usdt = gross_pnl_usdt - est_fee_usdt
+        fund_pct_adj = (funding_usdt / (pos.entry_price * fill_qty) * 100.0) if (pos.entry_price > 0 and fill_qty > 0) else 0.0
+        pnl_pct = gross_pnl_pct - fees_pct + fund_pct_adj
+        pnl_usdt = gross_pnl_usdt - est_fee_usdt + funding_usdt
         dur_sec = max(0.0, fill_ts - pos.open_time)
         if not self.risk_mgr.close_position(
             symbol, exit_px, f"OCO_{reason}",
@@ -968,7 +1068,10 @@ class ScannerEngine:
                     fill = self.exchange.get_last_sell_fill(symbol, int(pos.open_time * 1000) - 60_000)
 
             if oco_gone:
-                if fill and float(fill.get('qty', pos.quantity) if fill.get('qty') is not None else pos.quantity) > 0:
+                has_valid_fill = bool(
+                    fill and (fill['qty'] is not None and float(fill['qty'] or 0.0) > 0 if 'qty' in fill else pos.quantity > 0)
+                )
+                if has_valid_fill:
                     outcome = self._process_oco_fill(symbol, pos, oco_id, fill)
                     if outcome != 'NO_FILL':
                         return True
@@ -1101,7 +1204,7 @@ class ScannerEngine:
         for symbol in symbols:
             try:
                 pos = self.risk_mgr.get_position(symbol)
-                if not pos or pos.kind != "scanner":
+                if not pos or pos.kind not in ("scanner", "cta_trend"):
                     continue
 
                 if pos.details.get('pending_sell_client_oid'):
@@ -1114,7 +1217,10 @@ class ScannerEngine:
                         continue
 
                 try:
-                    curr_price = self.exchange.get_price(symbol)
+                    if self._is_futures() and hasattr(self.exchange, 'get_mark_price'):
+                        curr_price = self.exchange.get_mark_price(symbol)
+                    else:
+                        curr_price = self.exchange.get_price(symbol)
                 except Exception as e:
                     # F-27: Log warning and skip — hold timeout is based on open_time,
                     # not consecutive poll failures, so brief outages are safe.
@@ -1368,13 +1474,19 @@ class ScannerEngine:
                 f"remainder {remaining:.8f} below exchange minQty/minNotional — finalizing close."
             )
 
-        # Full fill (or dust remainder): compute net realized P&L (after estimated round-trip fees)
+        # Full fill (or dust remainder): compute net realized P&L (after estimated round-trip fees & Futures funding)
+        funding_usdt = 0.0
+        if self._is_futures() and hasattr(self.exchange, 'get_funding_fee_since'):
+            funding_usdt = float(self.exchange.get_funding_fee_since(symbol, int(pos.open_time * 1000)) or 0.0)
+            if pos.details is not None:
+                pos.details['funding_usdt'] = funding_usdt
         fees_pct = float(getattr(cfg, 'ROUND_TRIP_FEE_PCT', 0.2) or 0.0)
         gross_pnl_pct = pos.pnl_pct(exit_price)
         gross_pnl_usdt = ((pos.entry_price - exit_price) if is_short_pos else (exit_price - pos.entry_price)) * exec_qty
         est_fee_usdt = (pos.entry_price * exec_qty + exit_price * exec_qty) * (fees_pct / 200.0)
-        pnl_pct = gross_pnl_pct - fees_pct
-        pnl_usdt = gross_pnl_usdt - est_fee_usdt
+        fund_pct_adj = (funding_usdt / (pos.entry_price * exec_qty) * 100.0) if (pos.entry_price > 0 and exec_qty > 0) else 0.0
+        pnl_pct = gross_pnl_pct - fees_pct + fund_pct_adj
+        pnl_usdt = gross_pnl_usdt - est_fee_usdt + funding_usdt
 
         tx_ms = order.get('transactTime') or order.get('updateTime') or order.get('time')
         close_ts = (float(tx_ms) / 1000.0) if tx_ms else time.time()

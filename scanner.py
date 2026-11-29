@@ -43,6 +43,7 @@ class ScanResult:
     candidate_type: str = "standard"
     timeframe: str = "15m"
     side: str = "LONG"
+    is_aplus: bool = False
 
 
 class MarketScanner:
@@ -65,8 +66,15 @@ class MarketScanner:
             return self._btc_regime_cache
 
         try:
-            interval = getattr(self.cfg, 'BTC_REGIME_INTERVAL', '1h')
-            ema_period = getattr(self.cfg, 'BTC_REGIME_EMA_PERIOD', 200)
+            is_fut = (getattr(self.cfg, 'TRADING_MARKET', 'spot') == 'futures')
+            interval = (
+                getattr(self.cfg, 'FUTURES_BTC_REGIME_INTERVAL', '4h')
+                if is_fut else getattr(self.cfg, 'BTC_REGIME_INTERVAL', '1h')
+            )
+            ema_period = int(
+                getattr(self.cfg, 'FUTURES_BTC_REGIME_EMA_PERIOD', 180)
+                if is_fut else getattr(self.cfg, 'BTC_REGIME_EMA_PERIOD', 200)
+            )
             limit = max(ema_period + 300, 500)
             df = self.exchange.get_candles('BTCUSDT', interval=interval, limit=limit)
             if df is None or len(df) < ema_period + 1:
@@ -159,8 +167,12 @@ class MarketScanner:
                 if res and res.score >= min_score_cfg:
                     results.append(res)
 
-        results.sort(key=lambda x: x.score, reverse=True)
-        top_n = getattr(self.cfg, 'SCANNER_TOP_N', 3)
+        # Rank by score first, breaking ties by volatility-normalized stretch/forecast Z-score (avoids sluggish mega-cap crowding)
+        results.sort(
+            key=lambda x: (round(float(x.score), 4), float(getattr(x, 'breakout_atr_ratio', 0.0) or 0.0)),
+            reverse=True,
+        )
+        top_n = getattr(self.cfg, 'SCANNER_TOP_N', 5)
         final_results = results[:top_n]
 
         elapsed = time.time() - start_time
@@ -178,6 +190,161 @@ class MarketScanner:
             return True
         max_1h_age = max(base_max_age, 1800.0)
         return (time.time() % 3600.0) <= max_1h_age
+
+    def _is_4h_window_fresh(self) -> bool:
+        """Return True within 45 minutes of a 4h UTC candle close (00:00, 04:00, 08:00, 12:00, 16:00, 20:00)."""
+        base_max_age = float(getattr(self.cfg, 'MAX_SIGNAL_AGE_SEC', 0) or 0)
+        if base_max_age <= 0:
+            return True
+        max_4h_age = max(base_max_age, 2700.0)
+        return (time.time() % 14400.0) <= max_4h_age
+
+    def _analyze_cta_trend_4h(self, symbol: str, is_futures: bool, direction: str) -> Optional[ScanResult]:
+        """Multi-Speed 4h CTA Trend Rider (Man AHL / Carver 3-Speed EWMA + 20d Donchian + Chandelier ATR)."""
+        if not getattr(self.cfg, 'ENABLE_CTA_TREND_ENGINE', False):
+            return None
+        if not is_futures and getattr(self.cfg, 'CTA_SPOT_MAJORS_ONLY', True):
+            majors = set(getattr(self.cfg, 'CTA_SPOT_MAJORS', ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'LINKUSDT', 'SUIUSDT', 'AVAXUSDT', 'ADAUSDT']))
+            if symbol not in majors:
+                return None
+        try:
+            tf = getattr(self.cfg, 'CTA_TREND_INTERVAL', '4h')
+            donch_bars = max(20, int(getattr(self.cfg, 'CTA_DONCHIAN_BARS', 120) or 120))
+            req_bars = max(220, donch_bars + 90)
+            df = self.exchange.get_candles(symbol, interval=tf, limit=max(300, req_bars + 10))
+            if df is None or len(df) < req_bars:
+                return None
+            if not isinstance(df.index, pd.DatetimeIndex):
+                return None
+            df_closed = df.iloc[:-1] if len(df) >= 2 else df
+            if len(df_closed) < 205:
+                return None
+            # Guard against simplified unit-test stubs that return 15m/1h frames regardless of requested interval
+            bar_span = df_closed.index[-1] - df_closed.index[-2]
+            if bar_span < pd.Timedelta(hours=3, minutes=50):
+                return None
+
+            close = df_closed['close']
+            high = df_closed['high']
+            low = df_closed['low']
+            vol = df_closed['volume']
+            last_close = float(close.iloc[-1])
+            if last_close <= 0:
+                return None
+            last_closed_time = int(df_closed.index[-1].timestamp())
+
+            tr = pd.concat([
+                high - low,
+                (high - close.shift()).abs(),
+                (low - close.shift()).abs(),
+            ], axis=1).max(axis=1)
+            atr_series = tr.ewm(alpha=1 / 14, adjust=False).mean()
+            atr_val = float(atr_series.iloc[-1])
+            if np.isnan(atr_val) or atr_val <= 0 or (atr_val / last_close * 100.0) < 0.4:
+                return None
+
+            # 3-speed ATR-normalized EWMA forecast (12/48, 24/96, 48/192 on 4h bars)
+            f1 = (close.ewm(span=12, adjust=False).mean() - close.ewm(span=48, adjust=False).mean()) / atr_series.replace(0, np.nan)
+            f2 = (close.ewm(span=24, adjust=False).mean() - close.ewm(span=96, adjust=False).mean()) / atr_series.replace(0, np.nan)
+            f3 = (close.ewm(span=48, adjust=False).mean() - close.ewm(span=192, adjust=False).mean()) / atr_series.replace(0, np.nan)
+            forecast = float((0.35 * f1 + 0.35 * f2 + 0.30 * f3).iloc[-1])
+            if np.isnan(forecast):
+                return None
+
+            ema200 = float(close.ewm(span=200, adjust=False).mean().iloc[-1])
+            hi_chan = float(high.iloc[-(donch_bars + 1):-1].max())
+            lo_chan = float(low.iloc[-(donch_bars + 1):-1].min())
+            min_fc = float(getattr(self.cfg, 'CTA_MIN_FORECAST', 0.85) or 0.85)
+
+            t_side = None
+            if direction in ('both', 'long_only') and forecast >= min_fc and last_close > hi_chan and last_close > ema200:
+                t_side = 'LONG'
+            elif is_futures and direction in ('both', 'short_only') and forecast <= -min_fc and last_close < lo_chan and last_close < ema200:
+                t_side = 'SHORT'
+            if t_side is None:
+                return None
+
+            # Forming-bar chase / reversal guard
+            curr_px = float(df['close'].iloc[-1])
+            if t_side == 'LONG' and (curr_px > last_close * 1.015 or curr_px < last_close * 0.990):
+                return None
+            if t_side == 'SHORT' and (curr_px < last_close * 0.985 or curr_px > last_close * 1.010):
+                return None
+
+            if getattr(self.cfg, 'ENABLE_LISTING_AGE_FILTER', True) and hasattr(self.exchange, 'get_listing_age_days'):
+                min_age = int(getattr(self.cfg, 'MIN_LISTING_AGE_DAYS', 60) or 0)
+                if min_age > 0:
+                    age_d = self.exchange.get_listing_age_days(symbol, min_days=min_age)
+                    if age_d is not None and age_d < min_age:
+                        return None
+
+            max_spread = float(getattr(self.cfg, 'MAX_SPREAD_PCT', 0.25) or 0.25)
+            if hasattr(self.exchange, 'get_spread_pct'):
+                try:
+                    if float(self.exchange.get_spread_pct(symbol)) > max_spread:
+                        return None
+                except Exception:
+                    return None
+
+            if t_side == 'SHORT' and getattr(self.cfg, 'ENABLE_FUTURES_CONFIRMATION', True) and hasattr(self.exchange, 'get_futures_sentiment'):
+                try:
+                    f_sent = self.exchange.get_futures_sentiment(symbol, period='4h')
+                    if f_sent and f_sent.get('available') and float(f_sent.get('funding_pct', 0.0) or 0.0) < -0.025:
+                        return None
+                except Exception:
+                    pass
+
+            rsi_s = close.diff()
+            g = rsi_s.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+            ls = (-rsi_s.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+            rsi_val = float((100.0 - 100.0 / (1.0 + g / ls.replace(0, np.nan))).fillna(50.0).iloc[-1])
+            vol_ma = float(vol.rolling(20).mean().iloc[-1])
+            vol_ratio = float(vol.iloc[-1] / vol_ma) if vol_ma > 0 else 1.0
+            ref_24h = float(close.iloc[-7]) if len(close) >= 7 else last_close
+            pct_24h = ((last_close - ref_24h) / ref_24h * 100.0) if ref_24h > 0 else 0.0
+
+            # Wilder ADX(14) on closed 4h bars to detect A+ high-conviction trend alignment
+            up_m = high.diff()
+            dn_m = -low.diff()
+            pdm = pd.Series(np.where((up_m > dn_m) & (up_m > 0), up_m, 0.0), index=df_closed.index)
+            mdm = pd.Series(np.where((dn_m > up_m) & (dn_m > 0), dn_m, 0.0), index=df_closed.index)
+            atr_safe = atr_series.replace(0, np.nan)
+            pdi = 100.0 * pdm.ewm(alpha=1 / 14, adjust=False).mean() / atr_safe
+            mdi = 100.0 * mdm.ewm(alpha=1 / 14, adjust=False).mean() / atr_safe
+            dx = 100.0 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
+            adx_val = float(dx.ewm(alpha=1 / 14, adjust=False).mean().fillna(0.0).iloc[-1])
+            is_aplus = bool(abs(forecast) >= 1.6 and vol_ratio >= 1.5 and adx_val >= 25.0)
+
+            score = round(86.0 + min(abs(forecast), 6.0), 2)
+            label = "20d Donchian breakout" if t_side == 'LONG' else "20d Donchian breakdown"
+            aplus_tag = " [A+]" if is_aplus else ""
+            return ScanResult(
+                symbol=symbol,
+                score=score,
+                raw_score=score,
+                pump_penalty=0.0,
+                reason=f"CTA 4h Trend {t_side}{aplus_tag} ({label}, Forecast={forecast:+.2f}, ADX={adx_val:.0f}, Vol={vol_ratio:.1f}x)",
+                close_price=curr_px,
+                rsi=rsi_val,
+                volume_ratio=vol_ratio,
+                pct_change_24h=pct_24h,
+                atr=atr_val,
+                breakout_atr_ratio=round(abs(forecast), 3),
+                bid_ask_ratio=1.0,
+                last_closed_time=last_closed_time,
+                ema_score=35.0,
+                rsi_score=25.0,
+                vol_score=26.0,
+                breakout_score=round(min(abs(forecast), 6.0), 2),
+                ob_score=0.0,
+                candidate_type="cta_trend",
+                timeframe=tf,
+                side=t_side,
+                is_aplus=is_aplus,
+            )
+        except Exception as e:
+            log.debug(f"[SCANNER CTA 4H] {symbol} skipped: {e}")
+            return None
 
     def _analyze_symbol(self, symbol: str) -> Optional[ScanResult]:
         default_tf = getattr(self.cfg, 'SCANNER_INTERVAL', '15m')
@@ -234,9 +401,15 @@ class MarketScanner:
                             if s_1h and s_1h.score >= min_score:
                                 best_short = s_1h
 
-        if best_long and best_short:
-            return best_short if best_short.score > best_long.score else best_long
-        return best_short if best_short is not None else best_long
+        candidates_out = [c for c in (best_long, best_short) if c is not None]
+        if getattr(self.cfg, 'ENABLE_CTA_TREND_ENGINE', False) and self._is_4h_window_fresh():
+            cta_res = self._analyze_cta_trend_4h(symbol, is_futures=is_futures, direction=direction)
+            if cta_res is not None:
+                candidates_out.append(cta_res)
+        if not candidates_out:
+            return None
+        candidates_out.sort(key=lambda x: (round(float(x.score), 4), float(getattr(x, 'breakout_atr_ratio', 0.0) or 0.0)), reverse=True)
+        return candidates_out[0]
 
     def _analyze_short_climax_tf(self, symbol: str, tf: str) -> Optional[ScanResult]:
         """Validated Futures Extreme Climax Short (RSI >= 83 + Upper BB + Climax Volume + Anti-Squeeze Guards)."""
@@ -692,16 +865,11 @@ class MarketScanner:
                         max_fund = float(getattr(self.cfg, 'FUTURES_MAX_FUNDING_PCT', 0.05))
                         oi_flush_thr = float(getattr(self.cfg, 'FUTURES_OI_FLUSH_PCT', -1.5))
                         if oi_chg > max_oi_spike:
-                            # Confirm taker flow isn't aggressive dip-buying (>=55% taker buy) when tb_base is available
-                            taker_buy_ratio = 0.0
-                            if 'tb_base' in df_closed.columns and float(vol.iloc[-1]) > 0:
-                                taker_buy_ratio = float(df_closed['tb_base'].iloc[-1]) / float(vol.iloc[-1])
-                            if 'tb_base' not in df_closed.columns or taker_buy_ratio < 0.55:
-                                log.info(
-                                    f"[SCANNER] {symbol} ({tf}) skipped - Futures OI surging into dump "
-                                    f"(OI={oi_chg:+.2f}% > +{max_oi_spike:.1f}%, takerBuy={taker_buy_ratio:.0%}, short pile-on)"
-                                )
-                                return None
+                            log.info(
+                                f"[SCANNER] {symbol} ({tf}) skipped - Futures OI surging into dump "
+                                f"(OI={oi_chg:+.2f}% > +{max_oi_spike:.1f}%, aggressive short/absorption risk)"
+                            )
+                            return None
                         if fund_pct > max_fund:
                             log.info(
                                 f"[SCANNER] {symbol} ({tf}) skipped - Futures funding still overcrowded long "
@@ -761,7 +929,8 @@ class MarketScanner:
                 vol_score=vol_score,
                 breakout_score=breakout_score,
                 ob_score=ob_score,
-                timeframe=tf
+                timeframe=tf,
+                is_aplus=bool(strategy_mode == 'capitulation' and rsi <= 20.0 and vol_ratio >= 2.2),
             )
 
         except Exception as e:

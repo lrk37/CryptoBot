@@ -51,20 +51,47 @@ else:
 # --- 1b. USD-M Futures Mode Settings (Active only when TRADING_MARKET='futures') ---
 # Binance migrated Futures Demo Trading from testnet.binancefuture.com to demo-fapi.binance.com
 FUTURES_TESTNET_URL = os.getenv('FUTURES_TESTNET_URL', 'https://demo-fapi.binance.com/fapi').strip().rstrip('/')
-FUTURES_LEVERAGE = max(1, min(int(os.getenv('FUTURES_LEVERAGE', '2')), 10))
+FUTURES_LEVERAGE = max(1, min(int(os.getenv('FUTURES_LEVERAGE', '3')), 10))
 FUTURES_MARGIN_TYPE = os.getenv('FUTURES_MARGIN_TYPE', 'ISOLATED').strip().upper()
 if FUTURES_MARGIN_TYPE not in ('ISOLATED', 'CROSSED'):
     FUTURES_MARGIN_TYPE = 'ISOLATED'
-# 'both' = Long Capitulation + Extreme Climax Short | 'long_only' | 'short_only'
+# 'both' = Long + Short | 'long_only' | 'short_only'
 FUTURES_DIRECTION = os.getenv('FUTURES_DIRECTION', 'both').strip().lower()
 if FUTURES_DIRECTION not in ('both', 'long_only', 'short_only'):
     FUTURES_DIRECTION = 'both'
+FUTURES_BLOCK_SHORTS_IN_BULL_BTC = os.getenv('FUTURES_BLOCK_SHORTS_IN_BULL_BTC', 'True').lower() in ('true', '1', 't')
+FUTURES_BLOCK_LONGS_IN_BEAR_BTC = os.getenv('FUTURES_BLOCK_LONGS_IN_BEAR_BTC', 'True').lower() in ('true', '1', 't')
+FUTURES_BTC_REGIME_INTERVAL = os.getenv('FUTURES_BTC_REGIME_INTERVAL', '4h').strip()
+FUTURES_BTC_REGIME_EMA_PERIOD = int(os.getenv('FUTURES_BTC_REGIME_EMA_PERIOD', '180'))
+ENABLE_CONVICTION_SIZING = os.getenv('ENABLE_CONVICTION_SIZING', 'True').lower() in ('true', '1', 't')
+FUTURES_APLUS_LEVERAGE = max(1, min(int(os.getenv('FUTURES_APLUS_LEVERAGE', '5')), 10))
 FUTURES_SHORT_MIN_VOLUME_USDT = float(os.getenv('FUTURES_SHORT_MIN_VOLUME_USDT', '50000000'))
 FUTURES_SHORT_MAX_STOP_LOSS_PCT = float(os.getenv('FUTURES_SHORT_MAX_STOP_LOSS_PCT', '3.5'))
 FUTURES_SHORT_ATR_SL_MULTIPLIER = float(os.getenv('FUTURES_SHORT_ATR_SL_MULTIPLIER', '3.5'))
 FUTURES_SHORT_ATR_TP_MULTIPLIER = float(os.getenv('FUTURES_SHORT_ATR_TP_MULTIPLIER', '2.4'))
 FUTURES_SHORT_MIN_TP_PCT = float(os.getenv('FUTURES_SHORT_MIN_TP_PCT', '2.2'))
 FUTURES_SHORT_MAX_24H_PUMP_PCT = float(os.getenv('FUTURES_SHORT_MAX_24H_PUMP_PCT', '14.0'))
+
+# --- 1c. 4h Multi-Speed CTA Trend Rider Engine (Spot Bull Breakouts + Futures Bull/Bear Trends) ---
+ENABLE_CTA_TREND_ENGINE = os.getenv('ENABLE_CTA_TREND_ENGINE', 'True').lower() in ('true', '1', 't')
+CTA_TREND_INTERVAL = os.getenv('CTA_TREND_INTERVAL', '4h').strip()
+CTA_DONCHIAN_BARS = int(os.getenv('CTA_DONCHIAN_BARS', '120'))  # 20 days on 4h candles
+CTA_CHANDELIER_ATR_MULT = float(os.getenv('CTA_CHANDELIER_ATR_MULT', '3.5'))
+CTA_MIN_FORECAST = float(os.getenv('CTA_MIN_FORECAST', '0.85'))
+CTA_MAX_STOP_LOSS_PCT = float(os.getenv('CTA_MAX_STOP_LOSS_PCT', '12.0'))
+CTA_MAX_TP_PCT = float(os.getenv('CTA_MAX_TP_PCT', '35.0'))
+CTA_RISK_PER_TRADE_PCT = float(os.getenv('CTA_RISK_PER_TRADE_PCT', '3.5'))
+CTA_APLUS_RISK_PCT = float(os.getenv('CTA_APLUS_RISK_PCT', '4.8'))
+SCANNER_APLUS_RISK_PCT = float(os.getenv('SCANNER_APLUS_RISK_PCT', '4.2'))
+CTA_BREAK_EVEN_TRIGGER_PCT = float(os.getenv('CTA_BREAK_EVEN_TRIGGER_PCT', '3.2'))
+CTA_STAGNATION_HOURS = float(os.getenv('CTA_STAGNATION_HOURS', '20.0'))
+CTA_STAGNATION_MAX_MFE_PCT = float(os.getenv('CTA_STAGNATION_MAX_MFE_PCT', '1.8'))
+CTA_STAGNATION_LOSS_PCT = float(os.getenv('CTA_STAGNATION_LOSS_PCT', '1.5'))
+CTA_SPOT_MAJORS_ONLY = os.getenv('CTA_SPOT_MAJORS_ONLY', 'True').lower() in ('true', '1', 't')
+CTA_SPOT_MAJORS = [
+    'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT',
+    'LINKUSDT', 'SUIUSDT', 'AVAXUSDT', 'ADAUSDT',
+]
 
 # --- 2. Strategy & Dual-Timeframe Scanner Settings ---
 ENABLE_SCANNER = True
@@ -106,8 +133,8 @@ REQUIRE_CONFIRMATION = False
 SCANNER_TRADE_PCT = float(os.getenv('SCANNER_TRADE_PCT', '99'))
 MAX_TRADE_USDT = float(os.getenv('MAX_TRADE_USDT', '20'))  # Set 0 in .env to scale dynamically with USDT balance
 MIN_NOTIONAL_USDT = float(os.getenv('MIN_NOTIONAL_USDT', '11'))
-USE_RISK_BASED_SIZING = os.getenv('USE_RISK_BASED_SIZING', 'False').lower() in ('true', '1', 't')
-MAX_RISK_PER_TRADE_PCT = float(os.getenv('MAX_RISK_PER_TRADE_PCT', '2.5'))
+USE_RISK_BASED_SIZING = os.getenv('USE_RISK_BASED_SIZING', 'True' if IS_FUTURES else 'False').lower() in ('true', '1', 't')
+MAX_RISK_PER_TRADE_PCT = float(os.getenv('MAX_RISK_PER_TRADE_PCT', '3.0' if IS_FUTURES else '2.5'))
 USE_QUOTE_ORDER_QTY = True
 USE_LIMIT_MAKER_ENTRY = os.getenv('USE_LIMIT_MAKER_ENTRY', 'True').lower() in ('true', '1', 't')
 LIMIT_MAKER_WAIT_SEC = float(os.getenv('LIMIT_MAKER_WAIT_SEC', '6.0'))

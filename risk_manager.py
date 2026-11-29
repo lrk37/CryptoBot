@@ -11,6 +11,7 @@ CryptoBot Overview:
 """
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -42,6 +43,23 @@ def compute_stops(cfg, kind: str, entry_price: float, atr_value: float = 0.0, si
     Shared by the live RiskManager and backtest.py for both LONG and SHORT positions.
     """
     is_short = str(side or 'LONG').upper() == 'SHORT'
+    if kind == 'cta_trend':
+        chand_mult = float(getattr(cfg, 'CTA_CHANDELIER_ATR_MULT', 3.5) or 3.5)
+        max_sl_pct = float(getattr(cfg, 'CTA_MAX_STOP_LOSS_PCT', 12.0) or 12.0)
+        min_sl_pct = max(2.0, float(getattr(cfg, 'MIN_SL_PCT', 1.5) or 1.5))
+        max_tp_pct = float(getattr(cfg, 'CTA_MAX_TP_PCT', 35.0) or 35.0)
+        if is_short:
+            raw_sl = (entry_price + atr_value * chand_mult) if atr_value > 0 else entry_price * (1 + max_sl_pct / 100.0)
+            sl = max(raw_sl, entry_price * (1 + min_sl_pct / 100.0))
+            sl = min(sl, entry_price * (1 + max_sl_pct / 100.0))
+            tp = entry_price * max(0.20, 1.0 - max_tp_pct / 100.0)
+        else:
+            raw_sl = (entry_price - atr_value * chand_mult) if atr_value > 0 else entry_price * (1 - max_sl_pct / 100.0)
+            sl = min(raw_sl, entry_price * (1 - min_sl_pct / 100.0))
+            sl = max(sl, entry_price * (1 - max_sl_pct / 100.0))
+            tp = entry_price * (1.0 + max_tp_pct / 100.0)
+        return sl, tp, False, 0.0
+
     if is_short:
         use_atr = getattr(cfg, 'SCANNER_USE_ATR_STOPS', True)
         trail = getattr(cfg, 'SCANNER_TRAILING_STOP', True)
@@ -342,8 +360,9 @@ class RiskManager:
                     dt_prev = pos.details or {}
                     prev_part_pnl = float(dt_prev.get('partial_realized_pnl_usdt', 0.0) or 0.0)
                     prev_part_qty = float(dt_prev.get('partial_sold_qty', 0.0) or 0.0)
+                    funding_usdt = float(dt_prev.get('funding_usdt', 0.0) or 0.0)
                     tot_qty = prev_part_qty + eff_qty
-                    tot_pnl_usdt = prev_part_pnl + closed_slice.pnl_usdt(exit_price)
+                    tot_pnl_usdt = prev_part_pnl + closed_slice.pnl_usdt(exit_price) + funding_usdt
                     if pos.entry_price > 0 and tot_qty > 0:
                         pnl = (tot_pnl_usdt / (pos.entry_price * tot_qty)) * 100.0
                     else:
@@ -543,7 +562,41 @@ class RiskManager:
             fees_pct = trig['fees_pct']
             fee_adjusted_trigger = trig['trail_trigger_pct']
 
-            if getattr(self.cfg, 'ENABLE_BREAK_EVEN_STOP', True) and position.min_be_price == 0.0:
+            if position.kind == "cta_trend":
+                cta_be_trig = float(getattr(self.cfg, 'CTA_BREAK_EVEN_TRIGGER_PCT', 3.2) or 0.0)
+                if cta_be_trig > 0 and getattr(self.cfg, 'ENABLE_BREAK_EVEN_STOP', True) and position.min_be_price == 0.0:
+                    if position.pnl_pct(current_price) >= cta_be_trig:
+                        slip_buf_pct = max(float(getattr(self.cfg, 'BREAK_EVEN_SLIPPAGE_BUFFER_PCT', 0.10)), 0.15)
+                        if position.is_short:
+                            max_be = position.entry_price * (1 - ((fees_pct + slip_buf_pct) / 100.0))
+                            if max_be < position.stop_loss:
+                                position.min_be_price = max_be
+                                position.stop_loss = max_be
+                                state_dirty = True
+                                log.info(f"[CTA BREAK-EVEN] {position.symbol} (SHORT) locked profit floor at {max_be:.6f}")
+                        else:
+                            min_be = position.entry_price * (1 + ((fees_pct + slip_buf_pct) / 100.0))
+                            if min_be > position.stop_loss:
+                                position.min_be_price = min_be
+                                position.stop_loss = min_be
+                                state_dirty = True
+                                log.info(f"[CTA BREAK-EVEN] {position.symbol} (LONG) locked profit floor at {min_be:.6f}")
+                chand_mult = float(getattr(self.cfg, 'CTA_CHANDELIER_ATR_MULT', 3.5) or 3.5)
+                pos_atr = float((position.details or {}).get('atr', 0.0) or 0.0)
+                if pos_atr > 0 and position.pnl_pct(current_price) >= 2.0:
+                    if position.is_short:
+                        cand_sl = position.lowest_price + chand_mult * pos_atr
+                        if cand_sl < position.stop_loss * 0.9965:
+                            position.stop_loss = cand_sl
+                            state_dirty = True
+                            log.info(f"[CTA CHANDELIER] {position.symbol} (SHORT) tightened SL to {cand_sl:.6f}")
+                    else:
+                        cand_sl = position.highest_price - chand_mult * pos_atr
+                        if cand_sl > position.stop_loss * 1.0035:
+                            position.stop_loss = cand_sl
+                            state_dirty = True
+                            log.info(f"[CTA CHANDELIER] {position.symbol} (LONG) raised SL to {cand_sl:.6f}")
+            elif getattr(self.cfg, 'ENABLE_BREAK_EVEN_STOP', True) and position.min_be_price == 0.0:
                 if position.pnl_pct(current_price) >= trig['be_trigger_pct']:
                     slip_buf_pct = float(getattr(self.cfg, 'BREAK_EVEN_SLIPPAGE_BUFFER_PCT', 0.10))
                     if position.is_short:
@@ -615,6 +668,22 @@ class RiskManager:
                     log.info(f"[TREND INVALIDATED] {symbol} (SHORT) held >{max_hold / 3600:.0f}h and last closed {pos_tf} candle is above EMA21 -> closing")
                     return "TREND_INVALIDATED"
 
+            # SHORT 4b. Multi-day CTA Trend stagnation cut (20h dud) & forecast flip check (after 24h hold)
+            if kind == "cta_trend":
+                hold_sec_cta = time.time() - open_time
+                stag_h = float(getattr(self.cfg, 'CTA_STAGNATION_HOURS', 20.0) or 0.0)
+                if stag_h > 0 and hold_sec_cta >= stag_h * 3600.0:
+                    max_mfe = float(getattr(self.cfg, 'CTA_STAGNATION_MAX_MFE_PCT', 1.8) or 1.8)
+                    stag_loss = float(getattr(self.cfg, 'CTA_STAGNATION_LOSS_PCT', 1.5) or 1.5)
+                    mfe_now = ((entry_price - lowest) / entry_price * 100.0) if entry_price > 0 else 0.0
+                    cur_pnl = ((entry_price - current_price) / entry_price * 100.0) if entry_price > 0 else 0.0
+                    if mfe_now < max_mfe and cur_pnl <= -stag_loss:
+                        log.info(f"[CTA STAGNATION CUT] {symbol} (SHORT) held {hold_sec_cta / 3600:.1f}h with MFE={mfe_now:.2f}% and PnL={cur_pnl:+.2f}% -> cutting early")
+                        return "TREND_INVALIDATED"
+                if hold_sec_cta >= 86400 and self._cta_trend_flipped(symbol, is_short=True, interval=pos_tf):
+                    log.info(f"[CTA TREND FLIP] {symbol} (SHORT) 4h multi-speed forecast turned positive -> closing")
+                    return "TREND_INVALIDATED"
+
             return "HOLD"
 
         # 1. Take Profit
@@ -658,7 +727,47 @@ class RiskManager:
                 log.info(f"[TREND INVALIDATED] {symbol} held >{max_hold / 3600:.0f}h and last closed {pos_tf} candle is below EMA21 -> closing")
                 return "TREND_INVALIDATED"
 
+        # 4b. Multi-day CTA Trend stagnation cut (20h dud) & forecast flip check (after 24h hold)
+        if kind == "cta_trend":
+            hold_sec_cta = time.time() - open_time
+            stag_h = float(getattr(self.cfg, 'CTA_STAGNATION_HOURS', 20.0) or 0.0)
+            if stag_h > 0 and hold_sec_cta >= stag_h * 3600.0:
+                max_mfe = float(getattr(self.cfg, 'CTA_STAGNATION_MAX_MFE_PCT', 1.8) or 1.8)
+                stag_loss = float(getattr(self.cfg, 'CTA_STAGNATION_LOSS_PCT', 1.5) or 1.5)
+                mfe_now = ((highest - entry_price) / entry_price * 100.0) if entry_price > 0 else 0.0
+                cur_pnl = ((current_price - entry_price) / entry_price * 100.0) if entry_price > 0 else 0.0
+                if mfe_now < max_mfe and cur_pnl <= -stag_loss:
+                    log.info(f"[CTA STAGNATION CUT] {symbol} (LONG) held {hold_sec_cta / 3600:.1f}h with MFE={mfe_now:.2f}% and PnL={cur_pnl:+.2f}% -> cutting early")
+                    return "TREND_INVALIDATED"
+            if hold_sec_cta >= 86400 and self._cta_trend_flipped(symbol, is_short=False, interval=pos_tf):
+                log.info(f"[CTA TREND FLIP] {symbol} (LONG) 4h multi-speed forecast turned negative -> closing")
+                return "TREND_INVALIDATED"
+
         return "HOLD"
+
+    def _cta_trend_flipped(self, symbol: str, is_short: bool = False, interval: str = '4h') -> bool:
+        """Return True if the closed 4h multi-speed EWMA forecast reversed against the CTA trend trade."""
+        if not self.exchange:
+            return False
+        try:
+            tf = interval or getattr(self.cfg, 'CTA_TREND_INTERVAL', '4h')
+            df = self.exchange.get_candles(symbol, interval=tf, limit=220)
+            if df is None or len(df) < 200:
+                return False
+            closed = df.iloc[:-1]
+            c, h, l = closed['close'], closed['high'], closed['low']
+            tr = (h - l).combine((h - c.shift()).abs(), max).combine((l - c.shift()).abs(), max)
+            atr = tr.ewm(alpha=1 / 14, adjust=False).mean()
+            atr_last = float(atr.iloc[-1])
+            if atr_last <= 0 or math.isnan(atr_last):
+                return False
+            f1 = float((c.ewm(span=12, adjust=False).mean() - c.ewm(span=48, adjust=False).mean()).iloc[-1]) / atr_last
+            f2 = float((c.ewm(span=24, adjust=False).mean() - c.ewm(span=96, adjust=False).mean()).iloc[-1]) / atr_last
+            f3 = float((c.ewm(span=48, adjust=False).mean() - c.ewm(span=192, adjust=False).mean()).iloc[-1]) / atr_last
+            fc = 0.35 * f1 + 0.35 * f2 + 0.30 * f3
+            return (fc > 0.15) if is_short else (fc < -0.15)
+        except Exception:
+            return False
 
     def _closed_above_ema21(self, symbol: str, interval: str = None) -> bool:
         """True if the last CLOSED candle closed at or above its EMA21."""
@@ -952,15 +1061,17 @@ class RiskManager:
         mfe = round(pos.mfe_pct(), 2)
         mae = round(pos.mae_pct(), 2)
 
-        # F-23: Fee estimate uses both entry and exit values
+        # F-23: Fee estimate uses both entry and exit values (+ realized Futures funding when present)
+        dt = pos.details or {}
+        funding_usdt = round(float(dt.get('funding_usdt', 0.0) or 0.0), 4)
         fees_pct = getattr(self.cfg, 'ROUND_TRIP_FEE_PCT', 0.2)
         entry_val = pos.entry_price * pos.quantity
         exit_val = exit_price * pos.quantity
         est_fee_usdt = round((entry_val + exit_val) * (fees_pct / 200.0), 4)
-        net_pnl_pct = pnl_pct - fees_pct
-        net_pnl_usdt = pnl_usdt - est_fee_usdt
+        fund_pct_adj = (funding_usdt / entry_val * 100.0) if entry_val > 0 else 0.0
+        net_pnl_pct = pnl_pct - fees_pct + fund_pct_adj
+        net_pnl_usdt = pnl_usdt - est_fee_usdt + funding_usdt
 
-        dt = pos.details or {}
         raw_score = dt.get('raw_score', pos.entry_score)
         pump_penalty = dt.get('pump_penalty', 0.0)
 
@@ -976,8 +1087,9 @@ class RiskManager:
             'quantity': pos.quantity,
             'pnl_pct': round(pnl_pct, 4),          # GROSS (price move only)
             'pnl_usdt': round(pnl_usdt, 4),        # GROSS
-            'net_pnl_pct': round(net_pnl_pct, 4),  # after estimated round-trip fees
+            'net_pnl_pct': round(net_pnl_pct, 4),  # after estimated round-trip fees + funding
             'net_pnl_usdt': round(net_pnl_usdt, 4),
+            'funding_usdt': funding_usdt,
             'mfe_pct': mfe,
             'mae_pct': mae,
             'raw_score': raw_score,

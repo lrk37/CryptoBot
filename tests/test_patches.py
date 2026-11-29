@@ -3201,6 +3201,258 @@ class TestHardeningRegressionSuite(InTempDir):
         self.assertEqual(st_fill["type"], "TAKE_PROFIT_MARKET")
         self.assertEqual(algo_store["algos"][sl_aid]["algoStatus"], "CANCELED")
 
+    def test_futures_algo_audit_fixes_cta_trend_60usd_slots_and_backtester(self):
+        from pathlib import Path
+        import exchange as ex_mod
+        import dashboard
+        import scan_logger
+        from scanner import MarketScanner, ScanResult
+        from risk_manager import RiskManager, compute_stops
+        from backtest import StrategyBacktester
+
+        # 1. Bug 1 & Bug 2: Rejected/Expired algo child (0 qty) or lookup outage NEVER fakes FILLED; openAlgoOrders & cancel failure honored
+        bot, fc, _, _, nt, _, cfg = self._live_stack(
+            TRADING_MARKET="futures", USE_TESTNET=True, FUTURES_LEVERAGE=2,
+            MAX_OPEN_TRADES=2, MAX_TRADE_USDT=0.0, SCANNER_TRADE_PCT=96.0,
+        )
+        fc.futures_time = lambda: {"serverTime": int(time.time() * 1000)}
+        fc.futures_get_position_mode = lambda: {"dualSidePosition": False}
+        fc.futures_exchange_info = lambda: {
+            "symbols": [{
+                "symbol": "SOLUSDT", "quoteAsset": "USDT", "contractType": "PERPETUAL", "status": "TRADING",
+                "filters": [
+                    {"filterType": "LOT_SIZE", "minQty": "0.01", "stepSize": "0.01"},
+                    {"filterType": "MARKET_LOT_SIZE", "minQty": "0.01", "stepSize": "0.01"},
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "5.0"},
+                ],
+            }, {
+                "symbol": "BTCUSDT", "quoteAsset": "USDT", "contractType": "PERPETUAL", "status": "TRADING",
+                "filters": [
+                    {"filterType": "LOT_SIZE", "minQty": "0.001", "stepSize": "0.001"},
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.10"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "50.0"},
+                ],
+            }]
+        }
+        st_sim = {
+            "algos": {
+                101: {"algoId": 101, "orderType": "STOP_MARKET", "algoStatus": "FINISHED", "actualOrderId": "888", "triggerPrice": "96.0", "updateTime": 100},
+                102: {"algoId": 102, "orderType": "TAKE_PROFIT_MARKET", "algoStatus": "NEW", "actualOrderId": "", "triggerPrice": "104.0", "updateTime": 90},
+            },
+            "child_err": True,
+            "child_qty": "0.0",
+            "child_status": "EXPIRED",
+            "cancel_boom": False,
+            "mark_px": 99.50,
+            "last_px": 94.00,  # Scam-wick below SL $96 while mark_px is safely $99.50!
+        }
+        def _fapi(method, path, signed=False, **kw):
+            data = kw.get("data") or {}
+            if method == "get" and path == "algoOrder":
+                return st_sim["algos"].get(int(data["algoId"]))
+            if method == "get" and path == "openAlgoOrders":
+                return [v for v in st_sim["algos"].values() if v["algoStatus"] == "NEW"]
+            if method == "delete" and path == "algoOpenOrders":
+                if st_sim["cancel_boom"]:
+                    raise ConnectionError("network timeout")
+                for v in st_sim["algos"].values():
+                    if v["algoStatus"] == "NEW":
+                        v["algoStatus"] = "CANCELED"
+                return {"code": 200}
+            raise RuntimeError(f"Unexpected {method} {path}")
+
+        def _get_ord(symbol, orderId=None, origClientOrderId=None):
+            if st_sim["child_err"]:
+                raise ConnectionError("lookup timeout")
+            return {"orderId": orderId, "symbol": symbol, "status": st_sim["child_status"], "executedQty": st_sim["child_qty"], "avgPrice": "0"}
+
+        fc._request_futures_api = _fapi
+        fc.futures_get_order = _get_ord
+        fc.futures_get_open_orders = lambda symbol: []
+        fc.futures_cancel_all_open_orders = lambda symbol: {"code": 200}
+        fc.futures_symbol_ticker = lambda symbol: {"price": str(st_sim["last_px"])}
+        fc.futures_mark_price = lambda symbol: {"markPrice": str(st_sim["mark_px"])}
+        fc.futures_account = lambda: {
+            "canTrade": True, "totalWalletBalance": "60.0", "totalMarginBalance": "60.0", "availableBalance": "60.0",
+            "assets": [{"asset": "USDT", "walletBalance": "60.0", "marginBalance": "60.0", "availableBalance": "60.0"}],
+        }
+
+        with unittest.mock.patch.object(ex_mod, "Client", return_value=fc):
+            fconn = ex_mod.create_connector(cfg)
+
+        # Transient error fetching actualOrderId -> UNKNOWN (never fake FILLED!)
+        r_unk = fconn.get_oco_fill("SOLUSDT", "ALGO:101:102")
+        self.assertEqual(r_unk["status"], "UNKNOWN")
+        self.assertEqual(st_sim["algos"][102]["algoStatus"], "NEW")  # Sibling TP NOT prematurely canceled!
+
+        # Child EXPIRED with 0 qty while sibling TP is still NEW -> stays OPEN (never fake FILLED!)
+        st_sim["child_err"] = False
+        r_exp = fconn.get_oco_fill("SOLUSDT", "ALGO:101:102")
+        self.assertEqual(r_exp["status"], "OPEN")
+
+        # Network timeout during algoOpenOrders cancel returns False
+        st_sim["cancel_boom"] = True
+        self.assertFalse(fconn.cancel_open_orders("SOLUSDT"))
+        st_sim["cancel_boom"] = False
+        self.assertEqual(len(fconn.get_open_orders_strict("SOLUSDT")), 1)  # Sees openAlgoOrders!
+
+        # 2. Bug 3 & Bug 4: MARK_PRICE ignores LAST_PRICE scam-wick; sub-$5 Futures remainder is still sellable
+        self.assertAlmostEqual(fconn.get_mark_price("SOLUSDT"), 99.50, places=2)
+        self.assertTrue(fconn.is_sellable_qty("SOLUSDT", 0.03, ref_price=100.0))  # $3.00 < $5 minNotional, >= 0.01 minQty!
+
+        # 3. $60 2-Slot Auto-Compounding & BTC 0.001 minLot Affordability Check
+        self.assertTrue(fconn.is_affordable_entry_notional("SOLUSDT", 55.20, ref_price=100.0))
+        self.assertFalse(fconn.is_affordable_entry_notional("BTCUSDT", 55.20, ref_price=60000.0))  # 0.001 BTC = $60 > $55.20!
+
+        # 4. CTA 4h Multi-Speed Trend Rider + Chandelier Ratchet + Dashboard & ScanLogger Short Fixes
+        idx_4h = pd.date_range("2026-09-01", periods=250, freq="4h", tz="UTC")
+        trend_c = np.concatenate([np.full(180, 100.0), np.linspace(100.5, 132.0, 68), [135.0, 135.2]])
+        df_4h = pd.DataFrame({
+            "open": trend_c - 0.3, "high": trend_c + 0.8, "low": trend_c - 0.8,
+            "close": trend_c, "volume": np.full(250, 500.0), "quote_vol": trend_c * 500.0,
+        }, index=idx_4h)
+        ex_cta = types.SimpleNamespace(
+            get_candles=lambda sym, interval, limit=300: df_4h if interval == "4h" else None,
+            get_listing_age_days=lambda s, min_days=60: 200,
+            get_spread_pct=lambda s: 0.03,
+        )
+        sc_cta = MarketScanner(ex_cta, make_cfg(ENABLE_CTA_TREND_ENGINE=True, TRADING_MARKET="spot"))
+        res_cta = sc_cta._analyze_cta_trend_4h("SOLUSDT", is_futures=False, direction="long_only")
+        self.assertIsNotNone(res_cta)
+        self.assertEqual(res_cta.candidate_type, "cta_trend")
+        self.assertEqual(res_cta.side, "LONG")
+        self.assertGreaterEqual(res_cta.score, 86.0)
+
+        # Chandelier ratchet + CTA Break-Even lock raises CTA stop_loss cleanly as trend advances
+        rm_cta = RiskManager(make_cfg(
+            POSITIONS_FILE=os.path.join(self.tmp, "p_cta.json"),
+            TRADE_LOG_FILE=os.path.join(self.tmp, "t_cta.json"),
+            LOSS_STATE_FILE=os.path.join(self.tmp, "l_cta.json"),
+        ))
+        p_cta = rm_cta.open_position("SOLUSDT", 100.0, 1.0, kind="cta_trend", atr_value=2.0, details={"atr": 2.0})
+        init_sl = p_cta.stop_loss
+        self.assertAlmostEqual(init_sl, 93.0, places=2)  # 100 - 3.5 * 2.0
+        # At +3.5% gain (103.5), Chandelier (103.5 - 7 = 96.5) is still underwater, so CTA Break-Even locks profit above 100!
+        self.assertEqual(rm_cta.evaluate(p_cta, 103.5), "HOLD")
+        self.assertGreater(p_cta.stop_loss, 100.20)
+        self.assertEqual(rm_cta.evaluate(p_cta, 112.0), "HOLD")  # +12% trend -> Chandelier raises SL to 112 - 7 = 105!
+        self.assertAlmostEqual(p_cta.stop_loss, 105.0, places=2)
+
+        # ScanLogger Short forward PnL sign & Dashboard Futures mode badge
+        old_sl_file = scan_logger.SCAN_LOG_FILE
+        scan_logger.SCAN_LOG_FILE = Path(self.tmp) / "scan_sh.jsonl"
+        try:
+            sh_cand = ScanResult(
+                symbol="SOLUSDT", score=88.0, raw_score=88.0, pump_penalty=0.0, reason="Short",
+                close_price=100.0, rsi=85.0, volume_ratio=3.0, pct_change_24h=8.0, atr=1.0,
+                breakout_atr_ratio=2.0, bid_ask_ratio=0.7, last_closed_time=int(time.time()), side="SHORT",
+            )
+            scan_logger.log_scan_candidates([sh_cand])
+            rec = json.loads(scan_logger.SCAN_LOG_FILE.read_text(encoding="utf-8").strip())
+            rec["ts"] = time.time() - 4000
+            scan_logger.SCAN_LOG_FILE.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+            scan_logger.update_forward_returns(types.SimpleNamespace(get_price=lambda s: 95.0))
+            rec_after = json.loads(scan_logger.SCAN_LOG_FILE.read_text(encoding="utf-8").strip())
+            self.assertAlmostEqual(rec_after["pnl_1h_pct"], 5.0, places=2)  # Short 100 -> 95 = +5.0%!
+        finally:
+            scan_logger.SCAN_LOG_FILE = old_sl_file
+
+        with unittest.mock.patch.object(dashboard.cfg, "TRADING_MARKET", "futures"), \
+             unittest.mock.patch.object(dashboard.cfg, "USE_TESTNET", False), \
+             unittest.mock.patch.object(dashboard.cfg, "FUTURES_LEVERAGE", 2):
+            d_st = dashboard.collect_dashboard_state(self.tmp)
+            self.assertEqual(d_st["mode"], "LIVE FUTURES (2x)")
+
+        # 5. StrategyBacktester Futures + CTA Trend + 8h Funding exact Gate 0 accounting parity
+        bt_fut = StrategyBacktester(
+            initial_capital=60.0, trade_size_usdt=28.0, market="futures", leverage=2.0, enable_cta_trend=True
+        )
+        fund_idx = pd.date_range("2026-09-01", periods=125, freq="8h", tz="UTC") + pd.Timedelta(milliseconds=2)
+        fund_s = pd.Series(0.0001, index=fund_idx)
+        m_bt = bt_fut.run("SOLUSDT", df_4h, interval="4h", btc_df=df_4h, funding_series=fund_s)
+        self.assertGreaterEqual(m_bt.get("total_trades", 0), 1)
+        self.assertAlmostEqual(bt_fut.capital, 60.0 + sum(t["pnl_usdt"] for t in bt_fut.trades), places=2)
+
+    def test_futures_3x_sweetspot_bear_long_block_4h_btc_regime_and_cta_risk_sizing(self):
+        from scanner import MarketScanner, ScanResult
+        bot, fc, conn, rm, nt, eng, cfg = self._live_stack(
+            TRADING_MARKET="futures",
+            FUTURES_LEVERAGE=3,
+            FUTURES_BLOCK_LONGS_IN_BEAR_BTC=True,
+            USE_RISK_BASED_SIZING=True,
+            MAX_RISK_PER_TRADE_PCT=3.0,
+            CTA_RISK_PER_TRADE_PCT=3.5,
+            MAX_TRADE_USDT=0.0,
+            MAX_OPEN_TRADES=2,
+        )
+
+        # 1. Futures check_btc_regime queries 4h EMA180 macro thermometer (while Spot queries 1h EMA200)
+        queried = []
+        idx_4h = pd.date_range("2026-06-01", periods=250, freq="4h", tz="UTC")
+        df_bear = pd.DataFrame({
+            "open": np.linspace(100.0, 70.0, 250),
+            "high": np.linspace(101.0, 71.0, 250),
+            "low": np.linspace(99.0, 69.0, 250),
+            "close": np.linspace(100.0, 70.0, 250),
+            "volume": np.full(250, 100.0),
+            "quote_vol": np.full(250, 10000.0),
+        }, index=idx_4h)
+        ex_reg = types.SimpleNamespace(get_candles=lambda sym, interval, limit=500: (queried.append((sym, interval)) or df_bear))
+        sc_f = MarketScanner(ex_reg, cfg)
+        self.assertEqual(sc_f.check_btc_regime(), "BEARISH")
+        self.assertEqual(queried[-1], ("BTCUSDT", "4h"))
+
+        # 2. In BEARISH BTC on Futures, counter-trend LONG knife-catch (even score=88 >= 85) is blocked, while SHORT executes!
+        executed = []
+        eng.scanner.check_btc_regime = lambda: "BEARISH"
+        eng.scanner.scan_market = lambda active_symbols=None: [
+            ScanResult(
+                symbol="SUIUSDT", score=88.0, raw_score=88.0, pump_penalty=0.0, reason="Bear knife LONG",
+                close_price=2.0, rsi=18.0, volume_ratio=2.5, pct_change_24h=-8.0, atr=0.05,
+                breakout_atr_ratio=2.2, bid_ask_ratio=1.5, last_closed_time=int(time.time()) - 15, side="LONG",
+            ),
+            ScanResult(
+                symbol="XRPUSDT", score=87.0, raw_score=87.0, pump_penalty=0.0, reason="CTA 4h Trend SHORT",
+                close_price=1.0, rsi=32.0, volume_ratio=2.0, pct_change_24h=-6.0, atr=0.025,
+                breakout_atr_ratio=1.8, bid_ask_ratio=0.8, last_closed_time=int(time.time()) - 15,
+                side="SHORT", candidate_type="cta_trend", timeframe="4h",
+            ),
+        ]
+        eng._execute_entry = lambda r: (executed.append((r.symbol, r.side)) or True)
+        eng._scan_tick()
+        self.assertEqual(executed, [("XRPUSDT", "SHORT")])
+
+        # 3. 20-Hour Stagnation Cut closes dead CTA trades at -1.6% (when MFE < 1.8%), sparing genuine winners!
+        from risk_manager import RiskManager
+        rm_stag = RiskManager(make_cfg(
+            POSITIONS_FILE=os.path.join(self.tmp, "p_stag.json"),
+            TRADE_LOG_FILE=os.path.join(self.tmp, "t_stag.json"),
+            LOSS_STATE_FILE=os.path.join(self.tmp, "l_stag.json"),
+            CTA_STAGNATION_HOURS=20.0,
+            CTA_STAGNATION_MAX_MFE_PCT=1.8,
+            CTA_STAGNATION_LOSS_PCT=1.5,
+        ))
+        p_dud = rm_stag.open_position(
+            "AVAXUSDT", 100.0, 1.0, kind="cta_trend", atr_value=2.5,
+            open_time=time.time() - 21.0 * 3600.0, details={"atr": 2.5},
+        )
+        p_dud.highest_price = 100.8  # MFE +0.8% < 1.8%
+        self.assertEqual(rm_stag.evaluate(p_dud, 98.3), "TREND_INVALIDATED")  # -1.7% <= -1.5% -> cut early!
+
+        # 4. Dynamic A+ Conviction Boost switches Futures symbol from 3x -> 5x Isolated automatically
+        import exchange as ex_mod
+        fc.futures_time = lambda: {"serverTime": int(time.time() * 1000)}
+        fc.futures_get_position_mode = lambda: {"dualSidePosition": False}
+        lev_set = []
+        fc.futures_change_margin_type = lambda symbol, marginType: {"code": 200}
+        fc.futures_change_leverage = lambda symbol, leverage: lev_set.append((symbol, leverage)) or {"leverage": leverage}
+        with unittest.mock.patch.object(ex_mod, "Client", return_value=fc):
+            fconn_ap = ex_mod.create_connector(cfg)
+        self.assertTrue(fconn_ap.ensure_symbol_setup("SOLUSDT", leverage=3))
+        self.assertTrue(fconn_ap.ensure_symbol_setup("SOLUSDT", leverage=5))
+        self.assertEqual(lev_set, [("SOLUSDT", 3), ("SOLUSDT", 5)])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -33,6 +33,7 @@ def log_scan_candidates(candidates: list, exchange=None):
             'timestamp': datetime.now(timezone.utc).isoformat(),
             'ts': now,
             'symbol': c.symbol,
+            'side': str(getattr(c, 'side', 'LONG') or 'LONG').upper(),
             'score': c.score,
             'raw_score': getattr(c, 'raw_score', c.score),
             'ema_score': getattr(c, 'ema_score', 0),
@@ -113,12 +114,14 @@ def update_forward_returns(exchange, price_map: dict = None):
                     sym = r['symbol']
                     base_price = r.get('price_at_scan', 0)
 
+                    is_short = str(r.get('side', 'LONG') or 'LONG').upper() == 'SHORT'
                     # Update 1h return if age >= 3600s
                     if r.get('price_1h') is None and age >= 3600 and base_price > 0:
                         curr_p = _resolve_price(sym)
                         if curr_p and curr_p > 0:
                             r['price_1h'] = curr_p
-                            r['pnl_1h_pct'] = round(((curr_p - base_price) / base_price) * 100.0, 3)
+                            raw_1h = ((base_price - curr_p) if is_short else (curr_p - base_price)) / base_price * 100.0
+                            r['pnl_1h_pct'] = round(raw_1h, 3)
                             updated = True
 
                     # Update 4h return if age >= 14400s
@@ -126,7 +129,8 @@ def update_forward_returns(exchange, price_map: dict = None):
                         curr_p = _resolve_price(sym)
                         if curr_p and curr_p > 0:
                             r['price_4h'] = curr_p
-                            r['pnl_4h_pct'] = round(((curr_p - base_price) / base_price) * 100.0, 3)
+                            raw_4h = ((base_price - curr_p) if is_short else (curr_p - base_price)) / base_price * 100.0
+                            r['pnl_4h_pct'] = round(raw_4h, 3)
                             updated = True
 
                     new_lines.append(json.dumps(r) + "\n")
