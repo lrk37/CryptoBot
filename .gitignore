@@ -14,14 +14,19 @@ __pycache__/
 *$py.class
 
 # Runtime & State Files
-bot.log
+bot.log*
+bot_futures.log*
 positions.json
 positions.json.tmp
+positions_futures.json
 trade_log.json
 trade_log.json.tmp
+trade_log_futures.json
 scanner_state.json
+scanner_state_futures.json
 loss_state.json
 loss_state.json.tmp
+loss_state_futures.json
 
 # Backtest Data & Charts
 data/

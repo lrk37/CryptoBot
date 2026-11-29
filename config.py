@@ -21,14 +21,48 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# --- 1. API & Environment Credentials (Safe Default: Testnet) ---
+# --- 1. API, Market Mode & Environment Credentials (Safe Default: Spot + Testnet) ---
+# Set TRADING_MARKET='spot' (default) or 'futures' (USD-M Perpetual Futures with separate state files)
+TRADING_MARKET = os.getenv('TRADING_MARKET', 'spot').strip().lower()
+if TRADING_MARKET not in ('spot', 'futures'):
+    TRADING_MARKET = 'spot'
+IS_FUTURES = (TRADING_MARKET == 'futures')
+
 USE_TESTNET = os.getenv('USE_TESTNET', 'True').lower() in ('true', '1', 't')
 if USE_TESTNET:
-    API_KEY = os.getenv('BINANCE_TESTNET_API_KEY', '') or os.getenv('BINANCE_API_KEY', '')
-    API_SECRET = os.getenv('BINANCE_TESTNET_API_SECRET', '') or os.getenv('BINANCE_API_SECRET', '')
+    if IS_FUTURES:
+        API_KEY = (
+            os.getenv('BINANCE_FUTURES_TESTNET_API_KEY', '')
+            or os.getenv('BINANCE_TESTNET_API_KEY', '')
+            or os.getenv('BINANCE_API_KEY', '')
+        )
+        API_SECRET = (
+            os.getenv('BINANCE_FUTURES_TESTNET_API_SECRET', '')
+            or os.getenv('BINANCE_TESTNET_API_SECRET', '')
+            or os.getenv('BINANCE_API_SECRET', '')
+        )
+    else:
+        API_KEY = os.getenv('BINANCE_TESTNET_API_KEY', '') or os.getenv('BINANCE_API_KEY', '')
+        API_SECRET = os.getenv('BINANCE_TESTNET_API_SECRET', '') or os.getenv('BINANCE_API_SECRET', '')
 else:
     API_KEY = os.getenv('BINANCE_API_KEY', '')
     API_SECRET = os.getenv('BINANCE_API_SECRET', '')
+
+# --- 1b. USD-M Futures Mode Settings (Active only when TRADING_MARKET='futures') ---
+FUTURES_LEVERAGE = max(1, min(int(os.getenv('FUTURES_LEVERAGE', '2')), 10))
+FUTURES_MARGIN_TYPE = os.getenv('FUTURES_MARGIN_TYPE', 'ISOLATED').strip().upper()
+if FUTURES_MARGIN_TYPE not in ('ISOLATED', 'CROSSED'):
+    FUTURES_MARGIN_TYPE = 'ISOLATED'
+# 'both' = Long Capitulation + Extreme Climax Short | 'long_only' | 'short_only'
+FUTURES_DIRECTION = os.getenv('FUTURES_DIRECTION', 'both').strip().lower()
+if FUTURES_DIRECTION not in ('both', 'long_only', 'short_only'):
+    FUTURES_DIRECTION = 'both'
+FUTURES_SHORT_MIN_VOLUME_USDT = float(os.getenv('FUTURES_SHORT_MIN_VOLUME_USDT', '50000000'))
+FUTURES_SHORT_MAX_STOP_LOSS_PCT = float(os.getenv('FUTURES_SHORT_MAX_STOP_LOSS_PCT', '3.5'))
+FUTURES_SHORT_ATR_SL_MULTIPLIER = float(os.getenv('FUTURES_SHORT_ATR_SL_MULTIPLIER', '3.5'))
+FUTURES_SHORT_ATR_TP_MULTIPLIER = float(os.getenv('FUTURES_SHORT_ATR_TP_MULTIPLIER', '2.4'))
+FUTURES_SHORT_MIN_TP_PCT = float(os.getenv('FUTURES_SHORT_MIN_TP_PCT', '2.2'))
+FUTURES_SHORT_MAX_24H_PUMP_PCT = float(os.getenv('FUTURES_SHORT_MAX_24H_PUMP_PCT', '14.0'))
 
 # --- 2. Strategy & Dual-Timeframe Scanner Settings ---
 ENABLE_SCANNER = True
@@ -77,7 +111,7 @@ USE_LIMIT_MAKER_ENTRY = os.getenv('USE_LIMIT_MAKER_ENTRY', 'True').lower() in ('
 LIMIT_MAKER_WAIT_SEC = float(os.getenv('LIMIT_MAKER_WAIT_SEC', '6.0'))
 USE_EXCHANGE_OCO = True
 OCO_STOP_LIMIT_OFFSET_PCT = 0.8  # Place OCO stopLimitPrice 0.8% below stopPrice trigger
-ROUND_TRIP_FEE_PCT = 0.2
+ROUND_TRIP_FEE_PCT = float(os.getenv('ROUND_TRIP_FEE_PCT', '0.10' if IS_FUTURES else '0.2'))
 WARN_ZERO_BNB = os.getenv('WARN_ZERO_BNB', 'True').lower() in ('true', '1', 't')
 MIN_BNB_FEE_RESERVE_USDT = float(os.getenv('MIN_BNB_FEE_RESERVE_USDT', '1.0'))
 
@@ -148,8 +182,10 @@ RETRY_DELAY = 5
 SUBMITTING_RECOVERY_GRACE_SEC = 15
 SUBMITTING_NOT_FOUND_CONFIRMATIONS = 2
 BALANCE_CACHE_TTL = 10
-POSITIONS_FILE = 'positions.json'
-TRADE_LOG_FILE = 'trade_log.json'
+POSITIONS_FILE = os.getenv('POSITIONS_FILE', 'positions_futures.json' if IS_FUTURES else 'positions.json')
+TRADE_LOG_FILE = os.getenv('TRADE_LOG_FILE', 'trade_log_futures.json' if IS_FUTURES else 'trade_log.json')
+LOSS_STATE_FILE = os.getenv('LOSS_STATE_FILE', 'loss_state_futures.json' if IS_FUTURES else 'loss_state.json')
+SCANNER_STATE_FILE = os.getenv('SCANNER_STATE_FILE', 'scanner_state_futures.json' if IS_FUTURES else 'scanner_state.json')
 
 # --- 8. Telegram & Logging ---
 ENABLE_TELEGRAM = os.getenv('ENABLE_TELEGRAM', 'False').lower() in ('true', '1', 't')
@@ -159,5 +195,5 @@ TELEGRAM_TOKEN = os.getenv('TELEGRAM_TOKEN', '')
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID', '')
 DISPLAY_TIMEZONE = os.getenv('DISPLAY_TIMEZONE', 'Europe/Belgrade')  # DST-aware CET/CEST (UTC+1/UTC+2)
 DISPLAY_TZ_OFFSET_HOURS = int(os.getenv('DISPLAY_TZ_OFFSET_HOURS', '1'))  # Fallback fixed offset (UTC+1)
-LOG_FILE = os.getenv('LOG_FILE', 'bot.log')
+LOG_FILE = os.getenv('LOG_FILE', 'bot_futures.log' if IS_FUTURES else 'bot.log')
 LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO').upper()

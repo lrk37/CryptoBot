@@ -68,6 +68,13 @@ Instead of using a tight `-1.5%` stop-loss that gets hunted by normal crypto wic
 - **Consecutive Loss Pause:** Pauses scanning for `30 minutes` after `2` consecutive net losses (aggregating partial fills per logical trade).
 - **Latching Daily & Peak-Equity Circuit Breakers:** Latches and persists a full-day halt in `loss_state.json` if daily portfolio drawdown reaches `6%` (`MAX_DAILY_LOSS = 6`) or peak drawdown reaches `12%` (`MAX_TOTAL_DRAWDOWN_PCT = 12.0`), automatically adapting daily baselines upward on capital deposits (use `python bot.py --reset-breaker` after manual withdrawals).
 
+### E. Optional Separate USDⓈ-M Perpetual Futures Mode (`TRADING_MARKET=futures`)
+Keep `TRADING_MARKET=spot` (the default) for `1x` Spot trading, or set `TRADING_MARKET=futures` in `.env` to run on **Binance USDⓈ-M Perpetual Futures** using completely separate state files (`positions_futures.json`, `trade_log_futures.json`, `loss_state_futures.json`, `scanner_state_futures.json`, `bot_futures.log`):
+- **Two-Sided Mean-Reversion (`FUTURES_DIRECTION=both`, or `long_only` / `short_only`):**
+  - **`LONG` Side:** Proven Dual-Timeframe Capitulation bounce (`87.1%` 90d WR, `PF = 3.68` with Futures fees).
+  - **`SHORT` Side (`Extreme Climax Short`):** Shorts extreme parabolic blow-offs (`Close >= Upper BB`, `RSI >= 83`, stretched `+3.8%`/`+4.8%` above `EMA21`, `Vol >= 2.2x`) strictly on ultra-liquid `>= $50M/day` majors (`FUTURES_SHORT_MIN_VOLUME_USDT = 50000000`), blocking runaway squeezes (`24h > +14%` or negative funding `< -0.03%`) with a tighter `<= 3.5%` stop-loss (`82.7%` 90d WR, `PF = 2.42`).
+- **Hard Isolation & Exchange Bracket Safety:** Enforces `ISOLATED` margin (`FUTURES_LEVERAGE=2` default), `GTX` post-only entries, `reduceOnly=True` market exits, and exchange-native `MARK_PRICE` `STOP_MARKET` + `TAKE_PROFIT_MARKET` brackets.
+
 ---
 
 ## 3. Validated 90-Day & 365-Day Multi-Coin Performance

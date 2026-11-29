@@ -22,11 +22,13 @@ from typing import Optional, Set, Dict
 
 log = logging.getLogger(__name__)
 
-NON_RETRYABLE_CODES = {-1002, -2015, -2014, -2008, -2010, -1013}
+NON_RETRYABLE_CODES = {-1002, -2015, -2014, -2008, -2010, -1013, -2022, -4164, -5022}
 TERMINAL_ORDER_STATUSES = ('FILLED', 'CANCELED', 'EXPIRED', 'REJECTED', 'EXPIRED_IN_MATCH')
 NON_TERMINAL_ORDER_STATUSES = ('NEW', 'PENDING_NEW', 'PARTIALLY_FILLED')
 
 class BinanceConnector:
+    is_futures = False
+
     def __init__(self, cfg):
         self.cfg = cfg
         self.client = Client(cfg.API_KEY, cfg.API_SECRET, testnet=cfg.USE_TESTNET)
@@ -1033,12 +1035,19 @@ class BinanceConnector:
             tot_qty = sum(float(f['qty']) for f in order['fills'])
             if tot_qty > 0:
                 return tot_val / tot_qty
+        if 'avgPrice' in order and float(order.get('avgPrice') or 0) > 0:
+            return float(order['avgPrice'])
+        if 'cumQuote' in order and 'executedQty' in order:
+            c_quote = float(order.get('cumQuote', 0) or 0)
+            e_qty = float(order.get('executedQty', 0) or 0)
+            if e_qty > 0 and c_quote > 0:
+                return c_quote / e_qty
         if 'cummulativeQuoteQty' in order and 'executedQty' in order:
             c_quote = float(order.get('cummulativeQuoteQty', 0))
             e_qty = float(order.get('executedQty', 0))
             if e_qty > 0:
                 return c_quote / e_qty
-        return float(order.get('price', 0.0))
+        return float(order.get('price', 0.0) or order.get('stopPrice', 0.0) or 0.0)
 
     def cancel_open_orders(self, symbol):
         """Cancel all open orders for a symbol (e.g. before closing a position or syncing OCO).
@@ -1360,4 +1369,845 @@ class BinanceConnector:
                 self._last_oco_filter_rejected = True
             log.warning(f"[OCO FAILED] Could not place OCO for {symbol}: {e}. (Will rely on bot monitor loop)")
             return None
+
+
+class BinanceFuturesConnector(BinanceConnector):
+    """USD-M Perpetual Futures Connector (ISOLATED Margin + MARK_PRICE Bracket Stops + Post-Only GTX Entries).
+
+    Completely separated from Spot state and wallet balances when `TRADING_MARKET='futures'`.
+    """
+    is_futures = True
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.client = Client(cfg.API_KEY, cfg.API_SECRET, testnet=cfg.USE_TESTNET)
+        recv_win = int(getattr(cfg, 'RECV_WINDOW_MS', 10000) or 10000)
+        self.client.recvWindow = recv_win
+        if hasattr(self.client, '_get_request_kwargs'):
+            _orig_req_kw = self.client._get_request_kwargs
+            def _with_recv_window(method, signed: bool, force_params: bool = False, **kw):
+                if signed:
+                    d = kw.get('data')
+                    if d is None:
+                        d = {}
+                        kw['data'] = d
+                    if isinstance(d, dict):
+                        d.setdefault('recvWindow', recv_win)
+                return _orig_req_kw(method, signed, force_params, **kw)
+            self.client._get_request_kwargs = _with_recv_window
+
+        self._sync_time()
+
+        adapter = req_lib.adapters.HTTPAdapter(pool_connections=20, pool_maxsize=20)
+        self.client.session.mount('https://', adapter)
+        if getattr(cfg, 'USE_TESTNET', False):
+            try:
+                self.market_client = Client('', '', testnet=False)
+                self.market_client.session.mount('https://', adapter)
+            except Exception:
+                self.market_client = self.client
+        else:
+            self.market_client = self.client
+
+        self._info_cache = {}
+        self._info_cache_ts = {}
+        self._all_info_loaded_at = 0.0
+        self._balance_cache = {}
+        self._total_balance_cache = {}
+        self._margin_balance_cache = 0.0
+        self._balance_cache_time = 0.0
+        self._balance_lock = threading.Lock()
+        self._portfolio_cache = 0.0
+        self._portfolio_cache_time = 0.0
+        self._portfolio_lock = threading.Lock()
+        self._last_prices: Dict[str, float] = {}
+        self._last_order_unsent = False
+        self._last_oco_filter_rejected = False
+        self._listing_age_cache: Dict[str, tuple] = {}
+        self._funding_cache: Dict[str, float] = {}
+        self._funding_cache_time: float = 0.0
+        self._oi_cache: Dict[tuple, tuple] = {}
+        self._fapi_lock = threading.Lock()
+        self._fapi_session = req_lib.Session()
+        self._fapi_session.mount('https://', adapter)
+        self._symbol_margin_lev_ready: Dict[str, tuple] = {}
+
+        self._ensure_one_way_mode()
+        lev = int(getattr(cfg, 'FUTURES_LEVERAGE', 2) or 2)
+        mtype = getattr(cfg, 'FUTURES_MARGIN_TYPE', 'ISOLATED')
+        mode = 'FUTURES TESTNET (with LIVE Market Data)' if cfg.USE_TESTNET else 'LIVE USD-M FUTURES'
+        log.info(f"Binance Futures connected [{mode} | {lev}x {mtype}]")
+
+    def _sync_time(self) -> bool:
+        try:
+            if hasattr(self.client, 'futures_time'):
+                server_time = self.client.futures_time()
+            else:
+                server_time = self.client.get_server_time()
+            local_time = int(time.time() * 1000)
+            self.client.timestamp_offset = server_time['serverTime'] - local_time
+            log.info(f"Futures time offset synced: {self.client.timestamp_offset:+d} ms")
+            return True
+        except Exception as e:
+            log.warning(f"Failed to sync Futures server time: {e}")
+            return False
+
+    def _ensure_one_way_mode(self):
+        """Ensure account uses One-Way Position Mode (dualSidePosition=False) so BUY/SELL + reduceOnly is deterministic."""
+        if not hasattr(self.client, 'futures_get_position_mode'):
+            return
+        try:
+            pm = self._retry(self.client.futures_get_position_mode)
+            if isinstance(pm, dict) and pm.get('dualSidePosition') is True:
+                try:
+                    self.client.futures_change_position_mode(dualSidePosition='false')
+                    log.info("[FUTURES] Switched account position mode from Hedge Mode to One-Way Mode")
+                except BinanceAPIException as e:
+                    if getattr(e, 'code', None) == -4059:
+                        return
+                    log.error(
+                        f"[FUTURES WARNING] Account is in Hedge Mode and could not switch to One-Way Mode ({e}). "
+                        f"Close manual Futures positions and switch Position Mode to 'One-Way Mode' in Binance."
+                    )
+        except Exception as e:
+            log.debug(f"[FUTURES] Position mode check skipped: {e}")
+
+    def ensure_symbol_setup(self, symbol: str) -> bool:
+        """Set ISOLATED margin type and configured FUTURES_LEVERAGE for `symbol` (cached once confirmed)."""
+        lev = max(1, min(int(getattr(self.cfg, 'FUTURES_LEVERAGE', 2) or 2), 10))
+        mtype = str(getattr(self.cfg, 'FUTURES_MARGIN_TYPE', 'ISOLATED') or 'ISOLATED').upper()
+        if mtype not in ('ISOLATED', 'CROSSED'):
+            mtype = 'ISOLATED'
+        if self._symbol_margin_lev_ready.get(symbol) == (mtype, lev):
+            return True
+
+        if hasattr(self.client, 'futures_change_margin_type'):
+            try:
+                self.client.futures_change_margin_type(symbol=symbol, marginType=mtype)
+                log.info(f"[FUTURES] {symbol} margin type set to {mtype}")
+            except BinanceAPIException as e:
+                # -4046 = "No need to change margin type." (already set!)
+                if getattr(e, 'code', None) != -4046:
+                    log.error(f"[FUTURES] Failed setting {mtype} margin for {symbol}: {e}")
+                    return False
+            except Exception as e:
+                log.error(f"[FUTURES] Failed setting {mtype} margin for {symbol}: {e}")
+                return False
+
+        if hasattr(self.client, 'futures_change_leverage'):
+            try:
+                self._retry(self.client.futures_change_leverage, symbol=symbol, leverage=lev)
+                log.info(f"[FUTURES] {symbol} leverage set to {lev}x")
+            except Exception as e:
+                log.error(f"[FUTURES] Failed setting {lev}x leverage for {symbol}: {e}")
+                return False
+
+        self._symbol_margin_lev_ready[symbol] = (mtype, lev)
+        return True
+
+    def reconcile_client_order_strict(self, symbol: str, client_oid: str):
+        """Query USD-M Futures for `origClientOrderId` and return `(state, order)`."""
+        if not client_oid or not hasattr(self.client, 'futures_get_order'):
+            return 'ERROR', None
+        try:
+            existing = self.client.futures_get_order(symbol=symbol, origClientOrderId=client_oid)
+        except BinanceAPIException as e:
+            if getattr(e, 'code', None) == -2013:
+                return 'NOT_FOUND', None
+            return 'ERROR', None
+        except Exception:
+            return 'ERROR', None
+
+        if not existing:
+            return 'ERROR', None
+        if isinstance(existing, dict):
+            existing.setdefault('clientOrderId', client_oid)
+
+        status = str(existing.get('status', '')).upper()
+        if status in NON_TERMINAL_ORDER_STATUSES or not status:
+            poll_delay = min(max(float(getattr(self.cfg, 'RETRY_DELAY', 0.2)), 0.0), 0.5)
+            if poll_delay > 0:
+                time.sleep(poll_delay)
+            try:
+                refreshed = self.client.futures_get_order(symbol=symbol, origClientOrderId=client_oid)
+                if refreshed:
+                    existing = refreshed
+                    existing.setdefault('clientOrderId', client_oid)
+                    status = str(existing.get('status', '')).upper()
+            except Exception:
+                pass
+
+            if status in NON_TERMINAL_ORDER_STATUSES or not status:
+                if hasattr(self.client, 'futures_cancel_order'):
+                    cancel_resp = None
+                    try:
+                        cancel_resp = self.client.futures_cancel_order(symbol=symbol, origClientOrderId=client_oid)
+                    except Exception:
+                        cancel_resp = None
+                    try:
+                        after_cancel = self.client.futures_get_order(symbol=symbol, origClientOrderId=client_oid)
+                        if after_cancel:
+                            existing = after_cancel
+                            existing.setdefault('clientOrderId', client_oid)
+                        elif isinstance(cancel_resp, dict) and cancel_resp.get('status'):
+                            cancel_resp.setdefault('clientOrderId', client_oid)
+                            existing = cancel_resp
+                    except Exception:
+                        if isinstance(cancel_resp, dict) and cancel_resp.get('status'):
+                            cancel_resp.setdefault('clientOrderId', client_oid)
+                            existing = cancel_resp
+
+        if float(existing.get('executedQty', 0) or 0) > 0:
+            self.invalidate_balance_cache()
+        return 'FOUND', existing
+
+    def get_candles(self, symbol, interval, limit=100):
+        raw = self._retry(self.market_client.futures_klines, symbol=symbol, interval=interval, limit=limit)
+        df = pd.DataFrame(raw, columns=[
+            'open_time', 'open', 'high', 'low', 'close', 'volume',
+            'close_time', 'quote_vol', 'trades', 'tb_base', 'tb_quote', 'ignore'
+        ])
+        df['open_time'] = pd.to_datetime(df['open_time'], unit='ms', utc=True)
+        df.set_index('open_time', inplace=True)
+        for c in ('open', 'high', 'low', 'close', 'volume', 'quote_vol'):
+            df[c] = df[c].astype(float)
+        return df[['open', 'high', 'low', 'close', 'volume', 'quote_vol']]
+
+    def get_price(self, symbol):
+        t = self._retry(self.client.futures_symbol_ticker, symbol=symbol)
+        px = float(t['price'])
+        if px > 0:
+            self._last_prices[symbol] = px
+        return px
+
+    def get_spread_pct(self, symbol):
+        try:
+            book = self._retry(self.market_client.futures_order_book, symbol=symbol, limit=5)
+            best_bid = float(book['bids'][0][0]) if book.get('bids') else 0
+            best_ask = float(book['asks'][0][0]) if book.get('asks') else 0
+            if best_ask <= 0 or best_bid <= 0:
+                return 99.0
+            return ((best_ask - best_bid) / best_ask) * 100.0
+        except Exception as e:
+            log.warning(f"Futures spread check failed for {symbol}: {e}")
+            return 99.0
+
+    def get_orderbook_imbalance(self, symbol, depth=10):
+        try:
+            book = self._retry(self.market_client.futures_order_book, symbol=symbol, limit=depth)
+            bid_vol = sum(float(b[1]) for b in book.get('bids', []))
+            ask_vol = sum(float(a[1]) for a in book.get('asks', []))
+            if ask_vol <= 0 or bid_vol <= 0:
+                return 0.0
+            return bid_vol / ask_vol
+        except Exception as e:
+            log.warning(f"Futures orderbook imbalance check failed for {symbol}: {e}")
+            return 0.0
+
+    def get_listing_age_days(self, symbol: str, min_days: int = 60) -> Optional[int]:
+        now = time.time()
+        cached = self._listing_age_cache.get(symbol)
+        if cached is not None:
+            age_d, ts = cached
+            if age_d >= min_days or (now - ts) < 21600.0:
+                return age_d
+        try:
+            req_limit = max(int(min_days) + 5, 65)
+            raw = self._retry(self.market_client.futures_klines, symbol=symbol, interval='1d', limit=req_limit)
+            if raw is None:
+                return None
+            age_days = max(0, len(raw) - 1)
+            self._listing_age_cache[symbol] = (age_days, now)
+            return age_days
+        except Exception as e:
+            log.warning(f"Futures listing age lookup failed for {symbol}: {e}")
+            return None
+
+    def _refresh_futures_exchange_info(self):
+        info = self._retry(self.client.futures_exchange_info)
+        now = time.time()
+        for s in (info or {}).get('symbols', []):
+            sym = s.get('symbol')
+            if sym:
+                self._info_cache[sym] = s
+                self._info_cache_ts[sym] = now
+        self._all_info_loaded_at = now
+        return info
+
+    def get_all_usdt_symbols(self):
+        """Return all currently tradeable USD-M Perpetual USDT pairs."""
+        info = self._refresh_futures_exchange_info()
+        symbols = []
+        for s in (info or {}).get('symbols', []):
+            if (
+                s.get('quoteAsset') == 'USDT'
+                and s.get('contractType') == 'PERPETUAL'
+                and s.get('status') == 'TRADING'
+            ):
+                symbols.append(s['symbol'])
+        return symbols
+
+    def get_24h_tickers(self) -> Dict[str, dict]:
+        try:
+            tickers = self._retry(self.market_client.futures_ticker)
+            if isinstance(tickers, list):
+                return {t['symbol']: t for t in tickers if 'symbol' in t}
+            if isinstance(tickers, dict) and 'symbol' in tickers:
+                return {tickers['symbol']: tickers}
+            return {}
+        except Exception as e:
+            log.error(f"Failed to fetch Futures 24h tickers batch: {e}")
+            return {}
+
+    def _get_symbol_info(self, symbol):
+        now = time.time()
+        ttl = float(getattr(self.cfg, 'SYMBOL_INFO_CACHE_TTL', 21600))
+        cached_at = self._info_cache_ts.get(symbol, 0.0)
+        if symbol not in self._info_cache or (ttl > 0 and (now - cached_at) > ttl):
+            try:
+                self._refresh_futures_exchange_info()
+            except Exception as e:
+                log.warning(f"Failed to refresh Futures exchange info for {symbol}: {e}")
+        return self._info_cache.get(symbol)
+
+    def _round_lot_decimal(self, symbol, quantity) -> Decimal:
+        """Round down to the coarser of LOT_SIZE and MARKET_LOT_SIZE stepSize so both Limit and Market orders pass."""
+        try:
+            d_qty = Decimal(str(quantity))
+        except (InvalidOperation, ValueError):
+            return Decimal('0')
+        if d_qty <= 0:
+            return Decimal('0')
+        info = self._get_symbol_info(symbol)
+        if not info:
+            return d_qty
+        max_step = Decimal('0')
+        for f in info.get('filters', []):
+            if f.get('filterType') in ('LOT_SIZE', 'MARKET_LOT_SIZE'):
+                try:
+                    st = Decimal(str(f.get('stepSize', '0'))).normalize()
+                    if st > max_step:
+                        max_step = st
+                except (InvalidOperation, ValueError):
+                    pass
+        if max_step > 0:
+            return (d_qty / max_step).to_integral_value(rounding=ROUND_DOWN) * max_step
+        return d_qty
+
+    def _get_min_qty(self, symbol):
+        info = self._get_symbol_info(symbol)
+        if not info:
+            return 0.0
+        min_q = 0.0
+        for f in info.get('filters', []):
+            if f.get('filterType') in ('LOT_SIZE', 'MARKET_LOT_SIZE'):
+                min_q = max(min_q, float(f.get('minQty', 0) or 0))
+        return min_q
+
+    def _get_min_notional(self, symbol):
+        info = self._get_symbol_info(symbol)
+        if not info:
+            return 5.0
+        for f in info.get('filters', []):
+            if f.get('filterType') in ('MIN_NOTIONAL', 'NOTIONAL'):
+                return float(f.get('notional', f.get('minNotional', 5.0)) or 5.0)
+        return 5.0
+
+    def _refresh_balances(self) -> bool:
+        try:
+            acct = self._retry(self.client.futures_account)
+            bal_map = {}
+            tot_map = {}
+            for a in (acct or {}).get('assets', []):
+                asset = a.get('asset')
+                if not asset:
+                    continue
+                avail = float(a.get('availableBalance', 0) or 0)
+                wallet = float(a.get('walletBalance', avail) or 0)
+                margin_bal = float(a.get('marginBalance', wallet) or 0)
+                bal_map[asset] = avail
+                tot_map[asset] = margin_bal
+            if 'USDT' not in bal_map and hasattr(self.client, 'futures_account_balance'):
+                rows = self._retry(self.client.futures_account_balance) or []
+                for r in rows:
+                    asset = r.get('asset')
+                    if asset:
+                        avail = float(r.get('availableBalance', r.get('balance', 0)) or 0)
+                        bal = float(r.get('balance', avail) or 0)
+                        bal_map[asset] = avail
+                        tot_map[asset] = bal
+            self._balance_cache = bal_map
+            self._total_balance_cache = tot_map
+            tot_mb = float((acct or {}).get('totalMarginBalance', tot_map.get('USDT', 0.0)) or 0.0)
+            self._margin_balance_cache = tot_mb
+            self._balance_cache_time = time.time()
+            return True
+        except Exception as e:
+            log.warning(f"Failed to refresh Futures balances: {e}")
+            return False
+
+    def get_balance(self, asset, include_locked=False):
+        with self._balance_lock:
+            if not self._refresh_balances():
+                return 0.0
+            if include_locked:
+                return self._total_balance_cache.get(asset, 0.0)
+            return self._balance_cache.get(asset, 0.0)
+
+    def get_position_amt_signed(self, symbol: str) -> float:
+        """Signed open contract quantity on Binance USD-M Futures (>0 LONG, <0 SHORT, 0 flat)."""
+        rows = self._retry(self.client.futures_position_information, symbol=symbol)
+        tot = 0.0
+        for r in rows or []:
+            if r.get('symbol') == symbol:
+                tot += float(r.get('positionAmt', 0) or 0)
+        return tot
+
+    def get_asset_balance_fresh(self, symbol: str, side: str = None) -> float:
+        amt = self.get_position_amt_signed(symbol)
+        if side == 'LONG':
+            return max(0.0, amt)
+        if side == 'SHORT':
+            return max(0.0, -amt)
+        return abs(amt)
+
+    def get_asset_total(self, symbol: str, side: str = None) -> float:
+        return self.get_asset_balance_fresh(symbol, side=side)
+
+    def verify_asset_holding(self, symbol: str, expected_qty: float, side: str = None) -> bool:
+        actual = self.get_asset_total(symbol, side=side)
+        return actual >= expected_qty * 0.9
+
+    def check_bnb_fee_reserve(self, min_bnb_usdt: float = 1.0) -> dict:
+        """USD-M Futures deducts fees in USDT (never creating base-asset LOT_SIZE dust)."""
+        return {'ok': True, 'bnb_free': 0.0, 'bnb_usdt': 0.0, 'reason': 'FUTURES_USDT_FEES'}
+
+    def net_executed_qty(self, order, symbol):
+        if not order:
+            return 0.0
+        return max(float(order.get('executedQty', 0) or 0), 0.0)
+
+    def get_portfolio_value(self, symbols=None, quantities=None, fallback_prices=None):
+        """Total mark-to-market USD-M Futures equity (`totalMarginBalance` = wallet + unrealized PnL)."""
+        now = time.time()
+        with self._portfolio_lock:
+            if now - self._portfolio_cache_time < 15 and self._portfolio_cache > 0:
+                return self._portfolio_cache
+
+        with self._balance_lock:
+            ok = self._refresh_balances()
+            mb = self._margin_balance_cache
+
+        if not ok or mb <= 0:
+            with self._portfolio_lock:
+                if self._portfolio_cache > 0:
+                    return self._portfolio_cache
+            return 0.0
+
+        with self._portfolio_lock:
+            self._portfolio_cache = mb
+            self._portfolio_cache_time = now
+        return mb
+
+    def open_futures_position(
+        self,
+        symbol: str,
+        side: str = 'LONG',
+        notional_usdt: float = 0.0,
+        client_oid: str = None,
+        on_oid_update=None,
+    ):
+        """Open a LONG (BUY) or SHORT (SELL) USD-M Futures position with ISOLATED margin and optional GTX post-only chase."""
+        self._last_order_unsent = False
+        side_norm = str(side or 'LONG').upper()
+        order_side = 'BUY' if side_norm == 'LONG' else 'SELL'
+
+        notional_usdt = math.floor(float(notional_usdt or 0.0) * 100) / 100
+        min_notional = self._get_min_notional(symbol)
+        if notional_usdt < min_notional:
+            log.warning(f"[FUTURES] {symbol}: notional ${notional_usdt:.2f} below MIN_NOTIONAL ${min_notional:.2f}")
+            self._last_order_unsent = True
+            return None
+
+        if not self.ensure_symbol_setup(symbol):
+            self._last_order_unsent = True
+            return None
+
+        use_maker = (
+            getattr(self.cfg, 'USE_LIMIT_MAKER_ENTRY', False)
+            and hasattr(self.client, 'futures_create_order')
+            and hasattr(self.market_client, 'futures_order_book')
+        )
+        if use_maker:
+            return self._gtx_futures_entry_with_fallback(
+                symbol, side_norm, order_side, notional_usdt,
+                client_oid=client_oid, on_oid_update=on_oid_update,
+            )
+        return self._futures_market_entry(symbol, order_side, notional_usdt, client_oid=client_oid)
+
+    def _futures_market_entry(self, symbol: str, order_side: str, notional_usdt: float, client_oid: str = None):
+        try:
+            ref_px = self.get_price(symbol)
+        except Exception as e:
+            log.error(f"[FUTURES] Price lookup failed for {symbol} before entry: {e}")
+            self._last_order_unsent = True
+            return None
+
+        if ref_px <= 0:
+            self._last_order_unsent = True
+            return None
+
+        raw_qty = notional_usdt / ref_px
+        qty = self._round_lot(symbol, raw_qty)
+        min_qty = self._get_min_qty(symbol)
+        min_notional = self._get_min_notional(symbol)
+        if qty <= 0 or qty < min_qty or (qty * ref_px) < min_notional:
+            log.warning(
+                f"[FUTURES] {symbol}: rounded qty {qty} (${qty * ref_px:.2f}) below minQty={min_qty} "
+                f"or minNotional=${min_notional:.2f}"
+            )
+            self._last_order_unsent = True
+            return None
+
+        qty_str = self._format_qty(symbol, raw_qty)
+        log.info(f"[FUTURES {order_side}] {qty_str} {symbol} (~${qty * ref_px:.2f} notional)")
+        try:
+            order = self._submit_order_idempotent(
+                self.client.futures_create_order,
+                symbol=symbol,
+                side=order_side,
+                client_oid=client_oid,
+                type='MARKET',
+                quantity=qty_str,
+            )
+            self.invalidate_balance_cache()
+            return order
+        except Exception as e:
+            log.error(f"[FUTURES] Entry order failed {symbol} ({order_side}): {e}")
+            return None
+
+    def _gtx_futures_entry_with_fallback(
+        self,
+        symbol: str,
+        side_norm: str,
+        order_side: str,
+        notional_usdt: float,
+        client_oid: str = None,
+        on_oid_update=None,
+    ):
+        """Post-only GTX Limit chase at best_bid (LONG) or best_ask (SHORT), falling back to Market."""
+        try:
+            book = self._retry(self.market_client.futures_order_book, symbol=symbol, limit=5)
+            best_bid = float(book['bids'][0][0]) if (book and book.get('bids')) else 0.0
+            best_ask = float(book['asks'][0][0]) if (book and book.get('asks')) else 0.0
+        except Exception:
+            best_bid, best_ask = 0.0, 0.0
+
+        target_px = best_bid if side_norm == 'LONG' else best_ask
+        if target_px <= 0:
+            return self._futures_market_entry(symbol, order_side, notional_usdt, client_oid=client_oid)
+
+        raw_qty = notional_usdt / target_px
+        maker_qty = self._round_lot(symbol, raw_qty)
+        min_qty = self._get_min_qty(symbol)
+        min_notional = self._get_min_notional(symbol)
+        if maker_qty <= 0 or maker_qty < min_qty or (maker_qty * target_px) < min_notional:
+            return self._futures_market_entry(symbol, order_side, notional_usdt, client_oid=client_oid)
+
+        qty_str = self._format_qty(symbol, raw_qty)
+        px_str = self._format_price(symbol, target_px)
+        gtx_oid = client_oid or self._new_client_order_id(symbol, order_side)
+        wait_sec = max(1.0, min(float(getattr(self.cfg, 'LIMIT_MAKER_WAIT_SEC', 6.0) or 6.0), 15.0))
+
+        log.info(f"[FUTURES GTX] Posting post-only {order_side} for {symbol}: qty={qty_str} @ {px_str} (wait={wait_sec:.0f}s)")
+        try:
+            gtx_order = self.client.futures_create_order(
+                symbol=symbol,
+                side=order_side,
+                type='LIMIT',
+                timeInForce='GTX',
+                quantity=qty_str,
+                price=px_str,
+                newClientOrderId=gtx_oid,
+            )
+        except (BinanceAPIException, BinanceOrderException) as e:
+            # -5022 = Post Only rejected because book crossed -> rotate OID and execute Market immediately
+            mkt_oid = self._new_client_order_id(symbol, order_side)
+            if on_oid_update and not on_oid_update(mkt_oid):
+                self._last_order_unsent = True
+                return None
+            log.info(f"[FUTURES GTX -> MARKET] {symbol} post-only rejected ({e}); executing market fallback")
+            return self._futures_market_entry(symbol, order_side, notional_usdt, client_oid=mkt_oid)
+        except Exception as e:
+            log.warning(f"[FUTURES GTX] {symbol} submission error ({e}); reconciling before any fallback")
+            gtx_order = None
+
+        if isinstance(gtx_order, dict):
+            st0 = str(gtx_order.get('status', '')).upper()
+            if st0 == 'FILLED':
+                gtx_order.setdefault('clientOrderId', gtx_oid)
+                self.invalidate_balance_cache()
+                return gtx_order
+            if st0 == 'EXPIRED':
+                mkt_oid = self._new_client_order_id(symbol, order_side)
+                if on_oid_update and not on_oid_update(mkt_oid):
+                    self._last_order_unsent = True
+                    return None
+                return self._futures_market_entry(symbol, order_side, notional_usdt, client_oid=mkt_oid)
+
+        deadline = time.time() + wait_sec
+        while time.time() < deadline:
+            time.sleep(min(2.0, max(0.1, deadline - time.time())))
+            try:
+                polled = self.client.futures_get_order(symbol=symbol, origClientOrderId=gtx_oid)
+                if isinstance(polled, dict):
+                    st = str(polled.get('status', '')).upper()
+                    if st == 'FILLED':
+                        polled.setdefault('clientOrderId', gtx_oid)
+                        self.invalidate_balance_cache()
+                        return polled
+                    if st in TERMINAL_ORDER_STATUSES:
+                        break
+            except Exception:
+                pass
+
+        state, final_gtx = self.reconcile_client_order_strict(symbol, gtx_oid)
+        if state != 'FOUND' or not final_gtx or not self.is_order_terminal(final_gtx):
+            return final_gtx
+
+        exec_qty = float(final_gtx.get('executedQty', 0) or 0)
+        if exec_qty > 0:
+            self.invalidate_balance_cache()
+            return final_gtx
+
+        max_chase_pct = float(getattr(self.cfg, 'MAX_FORMING_BOUNCE_PCT', 0.45) or 0.45)
+        try:
+            curr_px = self.get_price(symbol)
+            moved_away = (
+                curr_px > target_px * (1.0 + max_chase_pct / 100.0)
+                if side_norm == 'LONG'
+                else curr_px < target_px * (1.0 - max_chase_pct / 100.0)
+            )
+            if moved_away:
+                log.info(
+                    f"[FUTURES GTX ABORTED] {symbol} ({side_norm}) moved from {target_px:.6f} to {curr_px:.6f} "
+                    f"during maker wait; skipping late market chase"
+                )
+                self._last_order_unsent = True
+                return None
+        except Exception:
+            pass
+
+        mkt_oid = self._new_client_order_id(symbol, order_side)
+        if on_oid_update and not on_oid_update(mkt_oid):
+            self._last_order_unsent = True
+            return None
+        log.info(f"[FUTURES GTX -> MARKET] {symbol} unfilled after {wait_sec:.0f}s; executing market fallback")
+        return self._futures_market_entry(symbol, order_side, notional_usdt, client_oid=mkt_oid)
+
+    def market_buy(self, symbol, quantity=0, usdt_amount=0, client_oid: str = None, on_oid_update=None):
+        lev = max(1, min(int(getattr(self.cfg, 'FUTURES_LEVERAGE', 2) or 2), 10))
+        notional = usdt_amount * lev if usdt_amount > 0 else quantity * self.get_price(symbol)
+        return self.open_futures_position(
+            symbol, side='LONG', notional_usdt=notional, client_oid=client_oid, on_oid_update=on_oid_update
+        )
+
+    def close_position_market(self, symbol: str, quantity: float, side: str = 'LONG', client_oid: str = None):
+        """Close an open LONG (via SELL) or SHORT (via BUY) using reduceOnly=True so it can NEVER flip sides."""
+        self._last_order_unsent = False
+        side_norm = str(side or 'LONG').upper()
+        close_side = 'SELL' if side_norm == 'LONG' else 'BUY'
+
+        qty = self._round_lot(symbol, quantity)
+        min_qty = self._get_min_qty(symbol)
+        if qty <= 0 or qty < min_qty:
+            actual = self.get_asset_balance_fresh(symbol, side=side_norm)
+            qty = self._round_lot(symbol, min(actual, quantity))
+            if qty <= 0 or qty < min_qty:
+                log.error(f"[FUTURES CLOSE] {symbol} ({side_norm}) qty={qty} below minQty={min_qty}")
+                self._last_order_unsent = True
+                return None
+
+        qty_str = self._format_qty(symbol, qty)
+        log.info(f"[FUTURES CLOSE {close_side}] {qty_str} {symbol} (reduceOnly=True)")
+        try:
+            order = self._submit_order_idempotent(
+                self.client.futures_create_order,
+                symbol=symbol,
+                side=close_side,
+                client_oid=client_oid,
+                type='MARKET',
+                quantity=qty_str,
+                reduceOnly='true',
+            )
+            self.invalidate_balance_cache()
+            return order
+        except BinanceAPIException as e:
+            if getattr(e, 'code', None) == -2022:
+                log.warning(f"[FUTURES CLOSE] {symbol} reduceOnly rejected (-2022: position already closed)")
+                self._last_order_unsent = True
+            else:
+                log.error(f"[FUTURES CLOSE] {symbol} failed: {e}")
+            return None
+        except Exception as e:
+            log.error(f"[FUTURES CLOSE] {symbol} failed: {e}")
+            return None
+
+    def market_sell(self, symbol, quantity, client_oid: str = None):
+        return self.close_position_market(symbol, quantity, side='LONG', client_oid=client_oid)
+
+    def cancel_open_orders(self, symbol):
+        try:
+            self._retry(self.client.futures_cancel_all_open_orders, symbol=symbol)
+            log.info(f"[FUTURES ORDERS] Cancelled open orders for {symbol}")
+            return True
+        except BinanceAPIException as e:
+            if getattr(e, 'code', None) == -2011:
+                return True
+            log.warning(f"Failed to cancel Futures open orders for {symbol}: {e}")
+            return False
+        except Exception as e:
+            log.warning(f"Failed to cancel Futures open orders for {symbol}: {e}")
+            return False
+
+    def get_open_orders(self, symbol):
+        try:
+            return self._retry(self.client.futures_get_open_orders, symbol=symbol)
+        except Exception as e:
+            log.warning(f"Failed to get Futures open orders for {symbol}: {e}")
+            return []
+
+    def get_open_orders_strict(self, symbol):
+        try:
+            return self._retry(self.client.futures_get_open_orders, symbol=symbol)
+        except Exception as e:
+            log.warning(f"Failed to get Futures open orders for {symbol}: {e}")
+            return None
+
+    def create_oco_sell(self, symbol, quantity, take_profit, stop_loss, side: str = 'LONG'):
+        """Place exchange-native MARK_PRICE STOP_MARKET + TAKE_PROFIT_MARKET protective bracket on USD-M Futures."""
+        self._last_oco_filter_rejected = False
+        side_norm = str(side or 'LONG').upper()
+        close_side = 'SELL' if side_norm == 'LONG' else 'BUY'
+
+        tp_price = self._round_price(symbol, take_profit)
+        sl_price = self._round_price(symbol, stop_loss)
+        tp_str = self._format_price(symbol, take_profit)
+        sl_str = self._format_price(symbol, stop_loss)
+
+        valid_geometry = (sl_price < tp_price) if side_norm == 'LONG' else (sl_price > tp_price)
+        if tp_price <= 0 or sl_price <= 0 or not valid_geometry:
+            self._last_oco_filter_rejected = True
+            log.warning(f"[FUTURES BRACKET ERROR] Invalid SL/TP geometry for {symbol} ({side_norm}): SL={sl_price}, TP={tp_price}")
+            return None
+
+        log.info(f"[FUTURES BRACKET] Submitting {close_side} SL/TP for {symbol} ({side_norm}) | TP: {tp_str} | SL: {sl_str} (MARK_PRICE)")
+        sl_order = None
+        try:
+            sl_order = self._retry(
+                self.client.futures_create_order,
+                symbol=symbol,
+                side=close_side,
+                type='STOP_MARKET',
+                stopPrice=sl_str,
+                closePosition='true',
+                workingType='MARK_PRICE',
+                priceProtect='TRUE',
+            )
+            tp_order = self._retry(
+                self.client.futures_create_order,
+                symbol=symbol,
+                side=close_side,
+                type='TAKE_PROFIT_MARKET',
+                stopPrice=tp_str,
+                closePosition='true',
+                workingType='MARK_PRICE',
+                priceProtect='TRUE',
+            )
+            sl_oid = (sl_order or {}).get('orderId')
+            tp_oid = (tp_order or {}).get('orderId')
+            if sl_oid is None or tp_oid is None:
+                self.cancel_open_orders(symbol)
+                return None
+            bracket_id = f"{sl_oid}:{tp_oid}"
+            log.info(f"[FUTURES BRACKET SUCCESS] {symbol} protected on exchange (BracketId: {bracket_id})")
+            return {'orderListId': bracket_id, 'sl_order_id': sl_oid, 'tp_order_id': tp_oid}
+        except (BinanceAPIException, BinanceOrderException) as e:
+            if sl_order is not None:
+                self.cancel_open_orders(symbol)
+            if getattr(e, 'code', None) == -1013:
+                self._last_oco_filter_rejected = True
+            log.warning(f"[FUTURES BRACKET FAILED] Could not place SL/TP for {symbol}: {e}. (Monitor loop active)")
+            return None
+        except Exception as e:
+            if sl_order is not None:
+                self.cancel_open_orders(symbol)
+            log.warning(f"[FUTURES BRACKET FAILED] Could not place SL/TP for {symbol}: {e}")
+            return None
+
+    def get_oco_fill(self, symbol: str, order_list_id, since_ms: int = 0) -> dict:
+        """Reconcile Futures protective bracket `'sl_oid:tp_oid'` and cancel sibling leg when one leg fills."""
+        raw_id = str(order_list_id or '')
+        parts = [p.strip() for p in raw_id.split(':') if p.strip()]
+        if not parts:
+            return {'status': 'UNKNOWN', 'order_list_id': order_list_id}
+
+        legs = []
+        had_api_ok = False
+        for pid in parts:
+            try:
+                oid_int = int(pid)
+            except ValueError:
+                return {'status': 'UNKNOWN', 'order_list_id': order_list_id}
+            try:
+                o = self._retry(self.client.futures_get_order, symbol=symbol, orderId=oid_int)
+                had_api_ok = True
+                if o:
+                    legs.append(o)
+            except BinanceAPIException as e:
+                if getattr(e, 'code', None) == -2013:
+                    had_api_ok = True
+                else:
+                    log.warning(f"Failed querying Futures bracket leg {oid_int} on {symbol}: {e}")
+            except Exception as e:
+                log.warning(f"Failed querying Futures bracket leg {oid_int} on {symbol}: {e}")
+
+        if not had_api_ok and not legs:
+            return {'status': 'UNKNOWN', 'order_list_id': order_list_id}
+        if not legs:
+            return {'status': 'NOT_FOUND', 'order_list_id': order_list_id, 'qty': 0.0}
+
+        filled_legs = [
+            o for o in legs
+            if str(o.get('status', '')).upper() == 'FILLED' and float(o.get('executedQty', 0) or 0) > 0
+        ]
+        if filled_legs:
+            # Cancel any remaining open sibling conditional leg immediately
+            if any(str(o.get('status', '')).upper() in NON_TERMINAL_ORDER_STATUSES for o in legs):
+                self.cancel_open_orders(symbol)
+            winner = max(filled_legs, key=lambda o: int(o.get('updateTime') or o.get('time') or 0))
+            exec_qty = float(winner.get('executedQty', 0) or 0)
+            avg_px = self.avg_fill_price(winner)
+            ts = int(winner.get('updateTime') or winner.get('time') or 0)
+            return {
+                'status': 'FILLED',
+                'price': avg_px,
+                'qty': exec_qty,
+                'type': winner.get('type') or winner.get('origType'),
+                'order_id': winner.get('orderId'),
+                'order_list_id': order_list_id,
+                'time': ts / 1000.0 if ts > 0 else None,
+            }
+
+        if any(str(o.get('status', '')).upper() in NON_TERMINAL_ORDER_STATUSES for o in legs):
+            return {'status': 'OPEN', 'order_list_id': order_list_id, 'qty': 0.0}
+
+        return {'status': 'CANCELED', 'order_list_id': order_list_id, 'qty': 0.0}
+
+
+def create_connector(cfg):
+    """Factory returning `BinanceFuturesConnector` when `TRADING_MARKET='futures'`, else `BinanceConnector` (Spot)."""
+    if str(getattr(cfg, 'TRADING_MARKET', 'spot') or 'spot').strip().lower() == 'futures':
+        return BinanceFuturesConnector(cfg)
+    return BinanceConnector(cfg)
 

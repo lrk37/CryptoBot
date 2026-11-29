@@ -2870,6 +2870,264 @@ class TestHardeningRegressionSuite(InTempDir):
         finally:
             time.sleep = orig_sleep
 
+    def test_futures_short_risk_math_break_even_trailing_and_stops(self):
+        from risk_manager import RiskManager, compute_stops
+        cfg = make_cfg(
+            TRADING_MARKET="futures",
+            ROUND_TRIP_FEE_PCT=0.10,
+            MIN_TRAILING_PROFIT_PCT=1.6,
+            BREAK_EVEN_TRIGGER_PCT=1.8,
+            BREAK_EVEN_SLIPPAGE_BUFFER_PCT=0.10,
+            SCANNER_TRAILING_STOP=True,
+            SCANNER_TRAILING_OFFSET=0.7,
+            FUTURES_SHORT_MAX_STOP_LOSS_PCT=3.5,
+            FUTURES_SHORT_MIN_TP_PCT=2.2,
+            POSITIONS_FILE=os.path.join(self.tmp, "pos_fut.json"),
+            TRADE_LOG_FILE=os.path.join(self.tmp, "tl_fut.json"),
+            LOSS_STATE_FILE=os.path.join(self.tmp, "ls_fut.json"),
+        )
+        sl, tp, trail, off = compute_stops(cfg, "scanner", 100.0, atr_value=0.8, side="SHORT")
+        self.assertGreater(sl, 100.0)
+        self.assertLessEqual(sl, 103.5001)
+        self.assertLess(tp, 100.0)
+        self.assertLessEqual(tp, 97.8001)
+        self.assertTrue(trail)
+
+        rm = RiskManager(cfg)
+        pos = rm.open_position("SOLUSDT", 100.0, 2.0, kind="scanner", atr_value=0.8, side="SHORT")
+        self.assertIsNotNone(pos)
+        self.assertTrue(pos.is_short)
+        self.assertEqual(pos.side, "SHORT")
+
+        # Price drops to $98.00 (+2.0% profit on SHORT) -> Break-Even lowers SL below $100 entry!
+        act1 = rm.evaluate(pos, 98.0)
+        self.assertEqual(act1, "HOLD")
+        self.assertLess(pos.stop_loss, 100.0)
+        self.assertAlmostEqual(pos.stop_loss, 99.80, places=2)  # 100 * (1 - 0.20%)
+
+        # Price bounces +0.8% off $98.00 low to $98.79 (>= 0.7% trailing offset) -> TRAILING_STOP
+        act2 = rm.evaluate(pos, 98.79)
+        self.assertEqual(act2, "TRAILING_STOP")
+        self.assertAlmostEqual(pos.mfe_pct(), 2.0, places=2)
+
+        # Partial + final close on SHORT logs positive net USDT profit and side="SHORT"
+        self.assertTrue(rm.partial_close_position("SOLUSDT", 1.0, 98.50, "TRAILING_STOP", fill_id="SH_P1"))
+        self.assertTrue(rm.close_position("SOLUSDT", 98.50, "TRAILING_STOP", fill_id="SH_P2", executed_qty=1.0))
+        stats = rm.get_expectancy_stats()
+        self.assertEqual(stats["total_trades"], 1)
+        self.assertEqual(stats["wins"], 1)
+        self.assertGreater(stats["net_pnl_usdt"], 2.5)  # +$3.00 gross - ~$0.20 fees = ~+$2.80
+        self.assertEqual(rm._trade_log[-1]["side"], "SHORT")
+
+    def test_scanner_extreme_climax_short_and_spot_isolation(self):
+        from scanner import MarketScanner
+        n = 140
+        closes = np.full(n, 100.0)
+        vols = np.full(n, 100.0)
+        # Gentle ramp then sudden +5.5% climax candle on closed bar [-2] (< +14% 24h anti-squeeze limit)
+        closes[-15:-2] = np.linspace(100.0, 102.0, 13)
+        closes[-2] = 108.5  # > Upper BB, RSI > 85, stretch above EMA21 > +5%
+        vols[-2] = 400.0    # > 2.2x volume climax
+        closes[-1] = 108.4  # live bar calm inside entry zone
+        df_climax = pd.DataFrame({
+            "open": closes - 0.3, "high": closes + 0.4, "low": closes - 0.4, "close": closes,
+            "volume": vols, "quote_vol": closes * vols,
+        }, index=pd.date_range("2026-11-25", periods=n, freq="15min", tz="UTC"))
+
+        f_state = {"fund": 0.04}
+        ex_mock = types.SimpleNamespace(
+            get_candles=lambda *a, **k: df_climax,
+            get_listing_age_days=lambda s, min_days=60: 120,
+            get_spread_pct=lambda s: 0.03,
+            get_orderbook_imbalance=lambda s, depth=10: 0.75,
+            get_futures_sentiment=lambda s, period="15m": {
+                "available": True, "oi_change_pct": 2.0, "funding_pct": f_state["fund"],
+            },
+        )
+
+        # 1. Spot mode NEVER emits SHORT signals
+        sc_spot = MarketScanner(ex_mock, make_cfg(TRADING_MARKET="spot", STRATEGY_MODE="capitulation", MIN_SCORE_TO_TRADE=75))
+        res_spot = sc_spot._analyze_symbol("ADAUSDT")
+        self.assertTrue(res_spot is None or res_spot.score < 75.0)
+        if res_spot is not None:
+            self.assertEqual(res_spot.side, "LONG")
+
+        # 2. Futures mode ('both') emits SHORT signal on $80M-volume major coin
+        sc_fut = MarketScanner(ex_mock, make_cfg(
+            TRADING_MARKET="futures", FUTURES_DIRECTION="both",
+            STRATEGY_MODE="capitulation", MIN_SCORE_TO_TRADE=75,
+            FUTURES_SHORT_MIN_VOLUME_USDT=50_000_000,
+        ))
+        sc_fut._last_tickers_24h = {"ADAUSDT": {"quoteVolume": "80000000", "priceChangePercent": "8.5"}}
+        res_sh = sc_fut._analyze_symbol("ADAUSDT")
+        self.assertIsNotNone(res_sh)
+        self.assertEqual(res_sh.side, "SHORT")
+        self.assertGreaterEqual(res_sh.score, 86.0)
+
+        # 3. Low-volume altcoin ($22M < $50M short floor) is blocked from shorting
+        sc_fut._last_tickers_24h = {"SMALLUSDT": {"quoteVolume": "22000000", "priceChangePercent": "8.5"}}
+        res_small = sc_fut._analyze_symbol("SMALLUSDT")
+        self.assertTrue(res_small is None or res_small.score < 75.0)
+
+        # 4. Deeply negative funding (-0.06% short-squeeze fuel) blocks SHORT entry
+        sc_fut._last_tickers_24h = {"ADAUSDT": {"quoteVolume": "80000000", "priceChangePercent": "8.5"}}
+        f_state["fund"] = -0.06
+        res_sqz = sc_fut._analyze_symbol("ADAUSDT")
+        self.assertTrue(res_sqz is None or res_sqz.score < 75.0)
+
+    def test_futures_connector_isolated_leverage_gtx_bracket_and_short_lifecycle(self):
+        import exchange as ex_mod
+        from scanner import ScanResult
+        from binance.exceptions import BinanceAPIException
+
+        bot, fc, _, _, nt, _, cfg = self._live_stack(
+            TRADING_MARKET="futures",
+            FUTURES_LEVERAGE=2,
+            FUTURES_MARGIN_TYPE="ISOLATED",
+            FUTURES_DIRECTION="both",
+            USE_LIMIT_MAKER_ENTRY=True,
+            LIMIT_MAKER_WAIT_SEC=1.0,
+            MAX_TRADE_USDT=30.0,
+            ROUND_TRIP_FEE_PCT=0.10,
+            LOSS_STATE_FILE=os.path.join(self.tmp, "loss_state_futures.json"),
+            SCANNER_STATE_FILE=os.path.join(self.tmp, "scanner_state_futures.json"),
+        )
+
+        # Attach USD-M Futures endpoints to FakeClient
+        fut_state = {
+            "pos_amt": 0.0,
+            "price": 100.0,
+            "orders": {},
+            "next_id": 500,
+            "margin_calls": [],
+            "lev_calls": [],
+            "cancel_all": 0,
+        }
+        fc.futures_time = lambda: {"serverTime": int(time.time() * 1000)}
+        fc.futures_get_position_mode = lambda: {"dualSidePosition": False}
+        fc.futures_exchange_info = lambda: {
+            "symbols": [{
+                "symbol": "SOLUSDT", "quoteAsset": "USDT", "contractType": "PERPETUAL", "status": "TRADING",
+                "filters": [
+                    {"filterType": "LOT_SIZE", "minQty": "0.01", "stepSize": "0.01"},
+                    {"filterType": "MARKET_LOT_SIZE", "minQty": "0.01", "stepSize": "0.01"},
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "5.0"},
+                ],
+            }]
+        }
+        fc.futures_account = lambda: {
+            "canTrade": True,
+            "totalWalletBalance": "60.0",
+            "totalMarginBalance": "60.0",
+            "availableBalance": "60.0",
+            "assets": [{"asset": "USDT", "walletBalance": "60.0", "marginBalance": "60.0", "availableBalance": "60.0"}],
+        }
+        fc.futures_symbol_ticker = lambda symbol: {"price": str(fut_state["price"])}
+        fc.futures_order_book = lambda symbol, limit=5: {"bids": [["99.98", "50"]], "asks": [["100.00", "50"]]}
+        fc.futures_position_information = lambda symbol: [{"symbol": symbol, "positionAmt": str(fut_state["pos_amt"])}]
+
+        def _change_margin(symbol, marginType):
+            fut_state["margin_calls"].append((symbol, marginType))
+            # Simulate Binance -4046 ("No need to change margin type") -> should be treated as success!
+            err = BinanceAPIException.__new__(BinanceAPIException)
+            err.code = -4046
+            err.message = "No need to change margin type."
+            err.status_code = 400
+            raise err
+
+        fc.futures_change_margin_type = _change_margin
+        fc.futures_change_leverage = lambda symbol, leverage: fut_state["lev_calls"].append((symbol, leverage)) or {"leverage": leverage}
+
+        def _create_fut_order(**kw):
+            fut_state["next_id"] += 1
+            oid = fut_state["next_id"]
+            otype = kw.get("type")
+            if otype == "LIMIT" and kw.get("timeInForce") == "GTX":
+                qty_f = float(kw["quantity"])
+                fut_state["pos_amt"] = -qty_f if kw["side"] == "SELL" else qty_f
+                o = {
+                    "orderId": oid, "symbol": kw["symbol"], "side": kw["side"], "type": "LIMIT",
+                    "clientOrderId": kw.get("newClientOrderId", f"oid-{oid}"),
+                    "status": "FILLED", "executedQty": kw["quantity"], "avgPrice": kw["price"],
+                    "cumQuote": str(qty_f * float(kw["price"])), "updateTime": int(time.time() * 1000),
+                }
+            else:
+                o = {
+                    "orderId": oid, "symbol": kw["symbol"], "side": kw["side"], "type": otype,
+                    "stopPrice": kw.get("stopPrice", "0"), "status": "NEW", "executedQty": "0",
+                    "avgPrice": "0", "updateTime": int(time.time() * 1000),
+                }
+            fut_state["orders"][oid] = o
+            return o
+
+        fc.futures_create_order = _create_fut_order
+        fc.futures_get_order = lambda symbol, orderId=None, origClientOrderId=None: (
+            fut_state["orders"].get(int(orderId)) if orderId is not None else next(
+                (v for v in fut_state["orders"].values() if v.get("clientOrderId") == origClientOrderId), None
+            )
+        )
+        fc.futures_get_open_orders = lambda symbol: [
+            v for v in fut_state["orders"].values() if v.get("status") == "NEW"
+        ]
+        def _cancel_all(symbol):
+            fut_state["cancel_all"] += 1
+            for v in fut_state["orders"].values():
+                if v.get("status") == "NEW":
+                    v["status"] = "CANCELED"
+            return {"code": 200}
+        fc.futures_cancel_all_open_orders = _cancel_all
+
+        with unittest.mock.patch.object(ex_mod, "Client", return_value=fc):
+            fut_conn = ex_mod.create_connector(cfg)
+        self.assertTrue(fut_conn.is_futures)
+        fut_conn.market_client = fc
+
+        from risk_manager import RiskManager
+        rm_fut = RiskManager(cfg)
+        rm_fut.set_exchange(fut_conn)
+        eng_fut = bot.ScannerEngine(fut_conn, rm_fut, nt)
+
+        # 1. Execute 2x SHORT entry ($30 margin -> $60 notional = 0.60 SOL @ $100.00 via GTX post-only)
+        sig_short = ScanResult(
+            symbol="SOLUSDT", score=88.0, raw_score=88.0, pump_penalty=0.0,
+            reason="Extreme climax SHORT", close_price=100.0, rsi=85.0, volume_ratio=3.0,
+            pct_change_24h=9.0, atr=0.8, breakout_atr_ratio=2.5, bid_ask_ratio=0.75,
+            last_closed_time=int(time.time()) - 20, side="SHORT",
+        )
+        self.assertTrue(eng_fut._execute_entry(sig_short))
+        self.assertEqual(fut_state["margin_calls"], [("SOLUSDT", "ISOLATED")])
+        self.assertEqual(fut_state["lev_calls"], [("SOLUSDT", 2)])
+
+        pos = rm_fut.get_position("SOLUSDT")
+        self.assertIsNotNone(pos)
+        self.assertTrue(pos.is_short)
+        self.assertAlmostEqual(pos.quantity, 0.60, places=2)  # $30 * 2x = $60 / $100 = 0.60 SOL
+        self.assertIn(":", str(pos.details.get("oco_order_list_id")))  # 'sl_oid:tp_oid'
+
+        # 2. Price drops -1.9% to $98.10 -> Break-Even arms below $100 AND syncs new BUY STOP_MARKET on exchange!
+        fut_state["price"] = 98.10
+        old_bracket = pos.details["oco_order_list_id"]
+        eng_fut._monitor_tick()
+        pos = rm_fut.get_position("SOLUSDT")
+        self.assertLess(pos.stop_loss, 100.0)
+        self.assertNotEqual(pos.details["oco_order_list_id"], old_bracket)
+
+        # 3. TAKE_PROFIT_MARKET leg fills on Binance @ $97.50 -> sibling STOP_MARKET canceled & winning trade logged!
+        sl_oid_s, tp_oid_s = pos.details["oco_order_list_id"].split(":")
+        tp_ord = fut_state["orders"][int(tp_oid_s)]
+        tp_ord.update({"status": "FILLED", "executedQty": "0.60", "avgPrice": "97.50", "cumQuote": "58.50"})
+        fut_state["pos_amt"] = 0.0
+        fut_state["price"] = 97.50
+        eng_fut._monitor_tick()
+
+        self.assertFalse(rm_fut.has_position("SOLUSDT"))
+        self.assertEqual(fut_state["orders"][int(sl_oid_s)]["status"], "CANCELED")
+        stats = rm_fut.get_expectancy_stats()
+        self.assertEqual(stats["total_trades"], 1)
+        self.assertEqual(stats["wins"], 1)
+        self.assertGreater(stats["net_pnl_usdt"], 1.35)  # ($100 - $97.50) * 0.60 - fees = ~+$1.44 USDT
+
 
 if __name__ == "__main__":
     unittest.main()

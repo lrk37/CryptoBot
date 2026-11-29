@@ -44,7 +44,9 @@ def _fetch_public_price(symbol: str) -> float:
         if cached and (now - cached[1]) < _PRICE_CACHE_TTL:
             return cached[0]
     try:
-        url = f"https://api.binance.com/api/v3/ticker/price?symbol={symbol}"
+        is_fut = str(getattr(cfg, "TRADING_MARKET", "spot") or "spot").lower() == "futures"
+        base_url = "https://fapi.binance.com/fapi/v1/ticker/price" if is_fut else "https://api.binance.com/api/v3/ticker/price"
+        url = f"{base_url}?symbol={symbol}"
         req = urllib.request.Request(url, headers={"User-Agent": "CryptoBot-Dashboard/1.0"})
         with urllib.request.urlopen(req, timeout=3) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -90,8 +92,8 @@ def collect_dashboard_state(base_dir: str = ".") -> dict:
     base = Path(base_dir)
     pos_file = str(base / getattr(cfg, "POSITIONS_FILE", "positions.json"))
     trade_file = str(base / getattr(cfg, "TRADE_LOG_FILE", "trade_log.json"))
-    loss_file = str(base / "loss_state.json")
-    scan_file = str(base / "scanner_state.json")
+    loss_file = str(base / getattr(cfg, "LOSS_STATE_FILE", "loss_state.json"))
+    scan_file = str(base / getattr(cfg, "SCANNER_STATE_FILE", "scanner_state.json"))
     log_file = str(base / getattr(cfg, "LOG_FILE", "bot.log"))
     charts_dir = base / "charts"
 
@@ -150,17 +152,27 @@ def collect_dashboard_state(base_dir: str = ".") -> dict:
         qty = float(p.get("quantity", 0.0) or 0.0)
         sl = float(p.get("stop_loss", 0.0) or 0.0)
         tp = float(p.get("take_profit", 0.0) or 0.0)
+        dt = p.get("details") or {}
+        side = str(p.get("side") or dt.get("side") or "LONG").upper()
+        is_short = (side == "SHORT")
         live_px = _fetch_public_price(sym) or entry_px
-        unreal_pct = ((live_px - entry_px) / entry_px * 100.0) if entry_px > 0 else 0.0
-        unreal_usdt = (live_px - entry_px) * qty
+        if is_short:
+            unreal_pct = ((entry_px - live_px) / entry_px * 100.0) if entry_px > 0 else 0.0
+            unreal_usdt = (entry_px - live_px) * qty
+            band = (sl - tp) if (sl > tp) else 1.0
+            progress_pct = max(0.0, min(100.0, ((sl - live_px) / band) * 100.0)) if sl > tp else 50.0
+            entry_marker_pct = max(0.0, min(100.0, ((sl - entry_px) / band) * 100.0)) if sl > tp else 50.0
+        else:
+            unreal_pct = ((live_px - entry_px) / entry_px * 100.0) if entry_px > 0 else 0.0
+            unreal_usdt = (live_px - entry_px) * qty
+            band = (tp - sl) if (tp > sl) else 1.0
+            progress_pct = max(0.0, min(100.0, ((live_px - sl) / band) * 100.0)) if tp > sl else 50.0
+            entry_marker_pct = max(0.0, min(100.0, ((entry_px - sl) / band) * 100.0)) if tp > sl else 50.0
         open_ts = float(p.get("open_time", now) or now)
         held_sec = max(0, int(now - open_ts))
-        band = (tp - sl) if (tp > sl) else 1.0
-        progress_pct = max(0.0, min(100.0, ((live_px - sl) / band) * 100.0)) if tp > sl else 50.0
-        entry_marker_pct = max(0.0, min(100.0, ((entry_px - sl) / band) * 100.0)) if tp > sl else 50.0
-        dt = p.get("details") or {}
         open_positions.append({
             "symbol": sym,
+            "side": side,
             "timeframe": dt.get("timeframe", getattr(cfg, "SCANNER_INTERVAL", "15m")),
             "entry_price": entry_px,
             "live_price": live_px,

@@ -36,13 +36,33 @@ def exit_triggers(cfg) -> dict:
     return {'fees_pct': fees_pct, 'trail_trigger_pct': trail_trigger, 'be_trigger_pct': be_trigger}
 
 
-def compute_stops(cfg, kind: str, entry_price: float, atr_value: float = 0.0):
+def compute_stops(cfg, kind: str, entry_price: float, atr_value: float = 0.0, side: str = 'LONG'):
     """Return (stop_loss, take_profit, trailing_enabled, trailing_offset_pct).
 
-    Shared by the live RiskManager and backtest.py.
-    ATR mode: SL distance = ATR * multiplier, clamped to [MIN_SL_PCT, max_sl_pct];
-              TP distance = ATR * multiplier, floored at MIN_TP_PCT.
+    Shared by the live RiskManager and backtest.py for both LONG and SHORT positions.
     """
+    is_short = str(side or 'LONG').upper() == 'SHORT'
+    if is_short:
+        use_atr = getattr(cfg, 'SCANNER_USE_ATR_STOPS', True)
+        trail = getattr(cfg, 'SCANNER_TRAILING_STOP', True)
+        trail_off = getattr(cfg, 'SCANNER_TRAILING_OFFSET', 0.7)
+        atr_sl_mult = float(getattr(cfg, 'FUTURES_SHORT_ATR_SL_MULTIPLIER', 3.5))
+        atr_tp_mult = float(getattr(cfg, 'FUTURES_SHORT_ATR_TP_MULTIPLIER', 2.4))
+        max_sl_pct = float(getattr(cfg, 'FUTURES_SHORT_MAX_STOP_LOSS_PCT', 3.5))
+        min_sl_pct = float(getattr(cfg, 'MIN_SL_PCT', 1.5))
+        min_tp_pct = float(getattr(cfg, 'FUTURES_SHORT_MIN_TP_PCT', 2.2))
+        if use_atr and atr_value > 0:
+            sl = entry_price + atr_value * atr_sl_mult
+            tp = entry_price - atr_value * atr_tp_mult
+            sl = max(sl, entry_price * (1 + min_sl_pct / 100.0))
+            sl = min(sl, entry_price * (1 + max_sl_pct / 100.0))
+            if min_tp_pct > 0:
+                tp = min(tp, entry_price * (1 - min_tp_pct / 100.0))
+        else:
+            sl = entry_price * (1 + max_sl_pct / 100.0)
+            tp = entry_price * (1 - min_tp_pct / 100.0)
+        return sl, tp, trail, trail_off
+
     if kind == 'scanner':
         use_atr = getattr(cfg, 'SCANNER_USE_ATR_STOPS', True)
         sl_pct = getattr(cfg, 'SCANNER_STOP_LOSS_PCT', 2.5)
@@ -98,31 +118,49 @@ class Position:
     entry_score: float = 0.0
     min_be_price: float = 0.0
     details: dict = field(default_factory=dict)
+    side: str = "LONG"
 
     def __post_init__(self):
+        if self.details and 'side' in self.details and self.side == "LONG":
+            d_side = str(self.details.get('side') or 'LONG').upper()
+            if d_side in ('LONG', 'SHORT'):
+                self.side = d_side
+        self.side = str(self.side or 'LONG').upper()
         if self.highest_price == 0.0:
             self.highest_price = self.entry_price
         if self.lowest_price == 0.0:
             self.lowest_price = self.entry_price
 
+    @property
+    def is_short(self) -> bool:
+        return self.side == "SHORT"
+
     def pnl_pct(self, current_price: float) -> float:
         if self.entry_price <= 0:
             return 0.0
+        if self.is_short:
+            return ((self.entry_price - current_price) / self.entry_price) * 100.0
         return ((current_price - self.entry_price) / self.entry_price) * 100.0
 
     def pnl_usdt(self, current_price: float) -> float:
+        if self.is_short:
+            return (self.entry_price - current_price) * self.quantity
         return (current_price - self.entry_price) * self.quantity
 
     def mfe_pct(self) -> float:
         """Max Favorable Excursion percentage."""
         if self.entry_price <= 0:
             return 0.0
+        if self.is_short:
+            return ((self.entry_price - self.lowest_price) / self.entry_price) * 100.0
         return ((self.highest_price - self.entry_price) / self.entry_price) * 100.0
 
     def mae_pct(self) -> float:
         """Max Adverse Excursion percentage."""
         if self.entry_price <= 0:
             return 0.0
+        if self.is_short:
+            return ((self.entry_price - self.highest_price) / self.entry_price) * 100.0
         return ((self.lowest_price - self.entry_price) / self.entry_price) * 100.0
 
 
@@ -173,8 +211,18 @@ class RiskManager:
                     )
                     continue
                 try:
-                    if not exchange.verify_asset_holding(symbol, pos.quantity):
-                        total_held = exchange.get_asset_total(symbol) if hasattr(exchange, 'get_asset_total') else 0.0
+                    try:
+                        held_ok = exchange.verify_asset_holding(symbol, pos.quantity, side=pos.side)
+                    except TypeError:
+                        held_ok = exchange.verify_asset_holding(symbol, pos.quantity)
+                    if not held_ok:
+                        if hasattr(exchange, 'get_asset_total'):
+                            try:
+                                total_held = exchange.get_asset_total(symbol, side=pos.side)
+                            except TypeError:
+                                total_held = exchange.get_asset_total(symbol)
+                        else:
+                            total_held = 0.0
                         if total_held > 0:
                             try:
                                 px = exchange.get_price(symbol)
@@ -216,13 +264,14 @@ class RiskManager:
         with self._lock:
             self._exiting_symbols.discard(symbol)
 
-    def _risk_params(self, kind: str, entry_price: float, atr_value: float = 0.0):
-        return compute_stops(self.cfg, kind, entry_price, atr_value)
+    def _risk_params(self, kind: str, entry_price: float, atr_value: float = 0.0, side: str = "LONG"):
+        return compute_stops(self.cfg, kind, entry_price, atr_value, side=side)
 
     def open_position(self, symbol: str, entry_price: float, quantity: float,
                       kind: str = "standard", atr_value: float = 0.0,
                       entry_reason: str = "", entry_score: float = 0.0,
-                      details: dict = None, open_time: float = None) -> Optional[Position]:
+                      details: dict = None, open_time: float = None,
+                      side: str = "LONG") -> Optional[Position]:
         with self._lock:
             if symbol in self._positions:
                 log.warning(f"Position already open for {symbol}, skipping.")
@@ -231,20 +280,26 @@ class RiskManager:
                 log.warning(f"Max open trades ({getattr(self.cfg, 'MAX_OPEN_TRADES', 1)}) reached.")
                 return None
 
-            sl, tp, trail, trail_off = self._risk_params(kind, entry_price, atr_value)
+            side_norm = str(side or (details or {}).get('side') or 'LONG').upper()
+            if side_norm not in ('LONG', 'SHORT'):
+                side_norm = 'LONG'
+            sl, tp, trail, trail_off = self._risk_params(kind, entry_price, atr_value, side=side_norm)
             ts = float(open_time) if (open_time is not None and open_time > 0) else time.time()
+            pos_details = dict(details or {})
+            if side_norm == 'SHORT':
+                pos_details['side'] = 'SHORT'
             pos = Position(
                 symbol=symbol, entry_price=entry_price, quantity=quantity,
                 stop_loss=sl, take_profit=tp, trailing=trail, trailing_offset=trail_off,
                 kind=kind, open_time=ts, entry_reason=entry_reason, entry_score=entry_score,
-                details=details or {}
+                details=pos_details, side=side_norm
             )
             self._positions[symbol] = pos
             if not self._save_positions():
                 self._positions.pop(symbol, None)
                 log.error(f"[OPEN FAILED] {symbol} could not be persisted to positions file; rolling back")
                 return None
-            log.info(f"[OPENED] {symbol} ({kind}) | entry={entry_price:.6f} qty={quantity} | SL={sl:.6f} TP={tp:.6f} Score={entry_score:.0f} Reason: {entry_reason}")
+            log.info(f"[OPENED] {symbol} ({kind} {side_norm}) | entry={entry_price:.6f} qty={quantity} | SL={sl:.6f} TP={tp:.6f} Score={entry_score:.0f} Reason: {entry_reason}")
             return pos
 
     def close_position(self, symbol: str, exit_price: float, exit_reason: str,
@@ -266,7 +321,7 @@ class RiskManager:
                 highest_price=pos.highest_price, lowest_price=pos.lowest_price,
                 kind=pos.kind, open_time=pos.open_time, min_be_price=pos.min_be_price,
                 entry_reason=pos.entry_reason, entry_score=pos.entry_score,
-                details=dict(pos.details or {}),
+                details=dict(pos.details or {}), side=pos.side,
             )
 
             already_logged = bool(
@@ -394,6 +449,7 @@ class RiskManager:
                 entry_reason=pos.entry_reason,
                 entry_score=pos.entry_score,
                 details=dict(prev_details),
+                side=pos.side,
             )
             if exit_price > 0 and not already_logged:
                 if not self._log_trade(sold_slice, exit_price, f"PARTIAL_{exit_reason}", fill_id=fill_id):
@@ -408,7 +464,7 @@ class RiskManager:
                 pos.details = {}
             pos.details['partial_realized_pnl_usdt'] = float(
                 pos.details.get('partial_realized_pnl_usdt', 0.0) or 0.0
-            ) + (exit_price - pos.entry_price) * sold_qty
+            ) + sold_slice.pnl_usdt(exit_price)
             pos.details['partial_sold_qty'] = float(
                 pos.details.get('partial_sold_qty', 0.0) or 0.0
             ) + sold_qty
@@ -490,12 +546,20 @@ class RiskManager:
             if getattr(self.cfg, 'ENABLE_BREAK_EVEN_STOP', True) and position.min_be_price == 0.0:
                 if position.pnl_pct(current_price) >= trig['be_trigger_pct']:
                     slip_buf_pct = float(getattr(self.cfg, 'BREAK_EVEN_SLIPPAGE_BUFFER_PCT', 0.10))
-                    min_be = position.entry_price * (1 + ((fees_pct + slip_buf_pct) / 100.0))
-                    if min_be > position.stop_loss:
-                        position.min_be_price = min_be
-                        position.stop_loss = min_be
-                        state_dirty = True
-                        log.info(f"[BREAK-EVEN] {position.symbol} raised SL to fee+slippage break-even {min_be:.6f}")
+                    if position.is_short:
+                        max_be = position.entry_price * (1 - ((fees_pct + slip_buf_pct) / 100.0))
+                        if max_be < position.stop_loss:
+                            position.min_be_price = max_be
+                            position.stop_loss = max_be
+                            state_dirty = True
+                            log.info(f"[BREAK-EVEN] {position.symbol} (SHORT) lowered SL to fee+slippage break-even {max_be:.6f}")
+                    else:
+                        min_be = position.entry_price * (1 + ((fees_pct + slip_buf_pct) / 100.0))
+                        if min_be > position.stop_loss:
+                            position.min_be_price = min_be
+                            position.stop_loss = min_be
+                            state_dirty = True
+                            log.info(f"[BREAK-EVEN] {position.symbol} raised SL to fee+slippage break-even {min_be:.6f}")
 
             if state_dirty:
                 self._save_positions()
@@ -504,6 +568,8 @@ class RiskManager:
             sl = position.stop_loss
             tp = position.take_profit
             highest = position.highest_price
+            lowest = position.lowest_price
+            is_short = position.is_short
             trailing = position.trailing
             trailing_offset = position.trailing_offset
             entry_price = position.entry_price
@@ -511,6 +577,45 @@ class RiskManager:
             open_time = position.open_time
             symbol = position.symbol
             pos_tf = (position.details or {}).get('timeframe', getattr(self.cfg, 'SCANNER_INTERVAL', '15m'))
+
+        if is_short:
+            # SHORT 1. Take Profit (price dropped to or below TP)
+            if current_price <= tp:
+                return "TAKE_PROFIT"
+
+            # SHORT 2. Stop Loss (price rose to or above SL)
+            if current_price >= sl:
+                return "STOP_LOSS"
+
+            # SHORT 3. Trailing Stop
+            if trailing and lowest > 0:
+                rise_pct = ((current_price - lowest) / lowest) * 100.0
+                peak_profit_pct = ((entry_price - lowest) / entry_price) * 100.0 if entry_price > 0 else 0.0
+                if peak_profit_pct >= fee_adjusted_trigger and rise_pct >= trailing_offset:
+                    return "TRAILING_STOP"
+
+            # SHORT 3b. Mean-reversion profit-take when price drops back to/below EMA21
+            if kind == "scanner" and getattr(self.cfg, 'STRATEGY_MODE', 'capitulation') == 'capitulation':
+                hold_sec = time.time() - open_time
+                decay_sec = 7200 if pos_tf == '1h' else 2700
+                min_ema_profit_pct = 0.55 if hold_sec >= decay_sec else 1.2
+                if entry_price > 0 and ((entry_price - current_price) / entry_price) * 100.0 >= min_ema_profit_pct:
+                    if self._closed_at_or_below_ema21(symbol, interval=pos_tf):
+                        log.info(f"[EMA21 REVERSION TP] {symbol} (SHORT) reclaimed EMA21 downward in profit (>= {min_ema_profit_pct:.2f}%) -> closing")
+                        return "TAKE_PROFIT"
+
+            # SHORT 4. Trend invalidation / max-hold exit
+            if kind == "scanner":
+                max_hold = getattr(self.cfg, 'MAX_SCANNER_HOLD_HOURS', 8) * 3600
+                hold_time = time.time() - open_time
+                if hold_time > max_hold * 2:
+                    log.info(f"[HOLD TIMEOUT] {symbol} (SHORT) exceeded hard hold limit ({hold_time / 3600:.1f}h > {max_hold * 2 / 3600:.0f}h) -> closing")
+                    return "MAX_HOLD_TIMEOUT"
+                if hold_time > max_hold and self._closed_above_ema21(symbol, interval=pos_tf):
+                    log.info(f"[TREND INVALIDATED] {symbol} (SHORT) held >{max_hold / 3600:.0f}h and last closed {pos_tf} candle is above EMA21 -> closing")
+                    return "TREND_INVALIDATED"
+
+            return "HOLD"
 
         # 1. Take Profit
         if current_price >= tp:
@@ -568,6 +673,22 @@ class RiskManager:
                 return False
             ema = closed['close'].ewm(span=span, adjust=False).mean().iloc[-1]
             return float(closed['close'].iloc[-1]) >= float(ema)
+        except Exception:
+            return False
+
+    def _closed_at_or_below_ema21(self, symbol: str, interval: str = None) -> bool:
+        """True if the last CLOSED candle closed at or below its EMA21 (single candle fetch for SHORT TP)."""
+        if not self.exchange:
+            return False
+        try:
+            span = int(getattr(self.cfg, 'EMA_SLOW', 21))
+            tf = interval or getattr(self.cfg, 'SCANNER_INTERVAL', '15m')
+            df = self.exchange.get_candles(symbol, interval=tf, limit=max(60, span * 3))
+            closed = df.iloc[:-1]
+            if len(closed) < span + 2:
+                return False
+            ema = closed['close'].ewm(span=span, adjust=False).mean().iloc[-1]
+            return float(closed['close'].iloc[-1]) <= float(ema)
         except Exception:
             return False
 
@@ -764,6 +885,7 @@ class RiskManager:
     def _save_loss_state(self) -> bool:
         # F-19: Persist daily start balance, peak equity, halt latch, and date. F-30: Thread-safe atomic write.
         try:
+            loss_fn = getattr(self.cfg, 'LOSS_STATE_FILE', 'loss_state.json')
             data = {
                 'losses': self._consecutive_losses,
                 'halt_until': self._loss_halt_until,
@@ -774,15 +896,16 @@ class RiskManager:
                 'halt_reason': str(self._last_halt_reason or ''),
                 'applied_fill_ids': list(self._applied_loss_fill_ids[-200:]),
             }
-            return self._atomic_write_json('loss_state.json', data)
+            return self._atomic_write_json(loss_fn, data)
         except Exception as e:
             log.error(f"Failed to save loss state: {e}")
             return False
 
     def _load_loss_state(self):
         try:
-            if Path('loss_state.json').exists():
-                with open('loss_state.json', 'r', encoding='utf-8') as f:
+            loss_fn = getattr(self.cfg, 'LOSS_STATE_FILE', 'loss_state.json')
+            if Path(loss_fn).exists():
+                with open(loss_fn, 'r', encoding='utf-8') as f:
                     data = json.load(f)
                     self._consecutive_losses = data.get('losses', 0)
                     self._loss_halt_until = data.get('halt_until', 0)
@@ -846,6 +969,7 @@ class RiskManager:
             'timestamp': datetime.now(timezone.utc).isoformat(),
             'trade_id': f"{pos.symbol}:{int(round(pos.open_time * 1000))}",
             'symbol': pos.symbol,
+            'side': pos.side,
             'kind': pos.kind,
             'entry_price': pos.entry_price,
             'exit_price': exit_price,

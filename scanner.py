@@ -42,6 +42,7 @@ class ScanResult:
     ob_score: float = 0.0
     candidate_type: str = "standard"
     timeframe: str = "15m"
+    side: str = "LONG"
 
 
 class MarketScanner:
@@ -165,7 +166,8 @@ class MarketScanner:
         elapsed = time.time() - start_time
         log.info(f"[SCANNER] Scan complete in {elapsed:.1f}s - {len(final_results)} candidates")
         for r in final_results:
-            log.info(f"  -> {r.symbol}: Score={r.score:.0f} (Raw={r.raw_score:.0f}, Pen={r.pump_penalty:.0f}) | Price={r.close_price:.6f} | 24h={r.pct_change_24h:+.2f}% - {r.reason}")
+            side_tag = f"[{getattr(r, 'side', 'LONG')}] " if getattr(self.cfg, 'TRADING_MARKET', 'spot') == 'futures' else ""
+            log.info(f"  -> {side_tag}{r.symbol}: Score={r.score:.0f} (Raw={r.raw_score:.0f}, Pen={r.pump_penalty:.0f}) | Price={r.close_price:.6f} | 24h={r.pct_change_24h:+.2f}% - {r.reason}")
 
         return final_results
 
@@ -182,29 +184,209 @@ class MarketScanner:
         dual_tf = getattr(self.cfg, 'ENABLE_DUAL_TIMEFRAME', True)
         one_hour_only = set(getattr(self.cfg, 'ONE_HOUR_ONLY_SYMBOLS', []))
         min_score = getattr(self.cfg, 'MIN_SCORE_TO_TRADE', 75)
+        is_futures = str(getattr(self.cfg, 'TRADING_MARKET', 'spot') or 'spot').lower() == 'futures'
+        direction = str(getattr(self.cfg, 'FUTURES_DIRECTION', 'both') or 'both').lower() if is_futures else 'long_only'
 
-        if dual_tf and symbol in one_hour_only:
-            if not self._is_1h_window_fresh():
-                return None
-            return self._analyze_symbol_tf(symbol, '1h')
+        best_long = None
+        if direction in ('both', 'long_only'):
+            if dual_tf and symbol in one_hour_only:
+                if self._is_1h_window_fresh():
+                    best_long = self._analyze_symbol_tf(symbol, '1h')
+            else:
+                res = self._analyze_symbol_tf(symbol, default_tf)
+                best_long = res
+                if dual_tf and default_tf == '15m' and (res is None or res.score < min_score):
+                    if self._is_1h_window_fresh():
+                        pct_hint = None
+                        t_map = getattr(self, '_last_tickers_24h', None) or {}
+                        if symbol in t_map:
+                            try:
+                                pct_hint = float((t_map.get(symbol) or {}).get('priceChangePercent', 0.0) or 0.0)
+                            except (TypeError, ValueError):
+                                pct_hint = None
+                        dip_24h = res.pct_change_24h if res is not None else pct_hint
+                        if dip_24h is None or dip_24h <= -1.5:
+                            res_1h = self._analyze_symbol_tf(symbol, '1h')
+                            if res_1h and res_1h.score >= min_score:
+                                best_long = res_1h
 
-        res = self._analyze_symbol_tf(symbol, default_tf)
-        if dual_tf and default_tf == '15m' and (res is None or res.score < min_score):
-            if not self._is_1h_window_fresh():
-                return res
-            pct_hint = None
+        best_short = None
+        if is_futures and direction in ('both', 'short_only') and getattr(self.cfg, 'STRATEGY_MODE', 'capitulation') == 'capitulation':
             t_map = getattr(self, '_last_tickers_24h', None) or {}
+            vol_24h = 0.0
             if symbol in t_map:
                 try:
-                    pct_hint = float((t_map.get(symbol) or {}).get('priceChangePercent', 0.0) or 0.0)
+                    vol_24h = float((t_map.get(symbol) or {}).get('quoteVolume', 0.0) or 0.0)
                 except (TypeError, ValueError):
-                    pct_hint = None
-            dip_24h = res.pct_change_24h if res is not None else pct_hint
-            if dip_24h is None or dip_24h <= -1.5:
-                res_1h = self._analyze_symbol_tf(symbol, '1h')
-                if res_1h and res_1h.score >= min_score:
-                    return res_1h
-        return res
+                    vol_24h = 0.0
+            min_short_vol = float(getattr(self.cfg, 'FUTURES_SHORT_MIN_VOLUME_USDT', 50_000_000) or 0.0)
+            # Only evaluate Shorts when 24h volume passes the stricter $50M major-coin floor (or when t_map wasn't populated in direct unit tests)
+            if not t_map or vol_24h >= min_short_vol:
+                if dual_tf and symbol in one_hour_only:
+                    if self._is_1h_window_fresh():
+                        best_short = self._analyze_short_climax_tf(symbol, '1h')
+                else:
+                    s_res = self._analyze_short_climax_tf(symbol, default_tf)
+                    best_short = s_res
+                    if dual_tf and default_tf == '15m' and (s_res is None or s_res.score < min_score):
+                        if self._is_1h_window_fresh():
+                            s_1h = self._analyze_short_climax_tf(symbol, '1h')
+                            if s_1h and s_1h.score >= min_score:
+                                best_short = s_1h
+
+        if best_long and best_short:
+            return best_short if best_short.score > best_long.score else best_long
+        return best_short if best_short is not None else best_long
+
+    def _analyze_short_climax_tf(self, symbol: str, tf: str) -> Optional[ScanResult]:
+        """Validated Futures Extreme Climax Short (RSI >= 83 + Upper BB + Climax Volume + Anti-Squeeze Guards)."""
+        try:
+            limit = getattr(self.cfg, 'SCANNER_CANDLE_LIMIT', 500)
+            df = self.exchange.get_candles(symbol, interval=tf, limit=limit)
+            if df is None or len(df) < 50:
+                return None
+
+            curr_market_price = float(df['close'].iloc[-1])
+            df_closed = df.iloc[:-1] if len(df) >= 2 else df
+            if len(df_closed) < 40:
+                return None
+
+            close = df_closed['close']
+            high = df_closed['high']
+            low = df_closed['low']
+            vol = df_closed['volume']
+
+            last_close = float(close.iloc[-1])
+            last_closed_time = int(df_closed.index[-1].timestamp())
+            bars_24h = 24 if tf == '1h' else 96
+            if len(close) < bars_24h or last_close <= 0:
+                return None
+
+            ref_24h = float(close.iloc[-bars_24h - 1]) if len(close) > bars_24h else float(close.iloc[-bars_24h])
+            pct_24h = ((last_close - ref_24h) / ref_24h) * 100.0 if ref_24h > 0 else 0.0
+            rolling_24h_low = float(low.iloc[-bars_24h:].min())
+            pump_from_low_24h = ((last_close - rolling_24h_low) / rolling_24h_low) * 100.0 if rolling_24h_low > 0 else 0.0
+
+            # Anti-Squeeze Guard: never short runaway multi-wave short squeezes (> +14% 24h or > +18% off 24h low)
+            max_short_pump = float(getattr(self.cfg, 'FUTURES_SHORT_MAX_24H_PUMP_PCT', 14.0))
+            if pct_24h > max_short_pump or pump_from_low_24h > (max_short_pump + 4.0) or pct_24h < -18.0:
+                return None
+
+            tr = pd.concat([
+                high - low,
+                (high - close.shift()).abs(),
+                (low - close.shift()).abs()
+            ], axis=1).max(axis=1)
+            atr_val = float(tr.rolling(14).mean().iloc[-1])
+            atr_pct = ((atr_val / last_close) * 100.0) if (last_close > 0 and not np.isnan(atr_val)) else 0.0
+            if atr_pct < getattr(self.cfg, 'STABLECOIN_ATR_THRESHOLD', 0.3):
+                return None
+
+            # Forming-bar guard: skip if move already reversed downward or is actively squeezing higher
+            live_close = float(df['close'].iloc[-1])
+            live_low = float(df['low'].iloc[-1])
+            max_drop_mult = 1.0 - float(getattr(self.cfg, 'MAX_FORMING_BOUNCE_PCT', 0.45)) / 100.0
+            max_low_mult = 1.0 - float(getattr(self.cfg, 'MAX_FORMING_HIGH_PCT', 0.85)) / 100.0
+            max_squeeze_mult = 1.0 + abs(float(getattr(self.cfg, 'MAX_FORMING_DUMP_PCT', -1.20))) / 100.0
+            if live_close < last_close * max_drop_mult or live_low <= last_close * max_low_mult:
+                return None
+            if live_close > last_close * max_squeeze_mult:
+                return None
+
+            ema21 = close.ewm(span=21, adjust=False).mean()
+            bb_mid = close.rolling(20).mean().iloc[-1]
+            bb_std = close.rolling(20).std().iloc[-1]
+            bb_up = bb_mid + 2.0 * bb_std if not np.isnan(bb_std) else last_close * 999.0
+
+            delta = close.diff()
+            avg_gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
+            avg_loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
+            g_last = float(avg_gain.iloc[-1])
+            l_last = float(avg_loss.iloc[-1])
+            if l_last == 0.0:
+                rsi = 100.0 if g_last > 0.0 else 50.0
+            else:
+                rsi = 100.0 - (100.0 / (1.0 + (g_last / l_last)))
+
+            vol_ma = float(vol.rolling(20).mean().iloc[-1])
+            vol_ratio = float(vol.iloc[-1] / vol_ma) if vol_ma > 0 else 1.0
+            stretch_up_pct = ((last_close - float(ema21.iloc[-1])) / last_close) * 100.0
+            req_stretch = 3.8 if tf == '15m' else 4.8
+
+            if not (last_close >= bb_up and rsi >= 83.0 and stretch_up_pct >= req_stretch and vol_ratio >= 2.2):
+                return None
+
+            # Passed Extreme Climax technical gate -> run listing-age, spread, orderbook, and funding checks
+            if getattr(self.cfg, 'ENABLE_LISTING_AGE_FILTER', True):
+                min_age_days = int(getattr(self.cfg, 'MIN_LISTING_AGE_DAYS', 60) or 0)
+                if min_age_days > 0 and hasattr(self.exchange, 'get_listing_age_days'):
+                    age_days = self.exchange.get_listing_age_days(symbol, min_days=min_age_days)
+                    if age_days is not None and age_days < min_age_days:
+                        return None
+
+            max_spread = getattr(self.cfg, 'MAX_SPREAD_PCT', 0.25)
+            if hasattr(self.exchange, 'get_spread_pct'):
+                try:
+                    if float(self.exchange.get_spread_pct(symbol)) > max_spread:
+                        return None
+                except Exception:
+                    return None
+
+            try:
+                bid_ask = float(self.exchange.get_orderbook_imbalance(symbol, depth=10))
+            except Exception:
+                bid_ask = 1.0
+            # Block shorting into massive 3x+ bid-wall buying imbalance
+            if bid_ask <= 0 or bid_ask > 2.8:
+                return None
+
+            ema_score = 30.0
+            rsi_score = 31.0
+            vol_score = 25.0
+            ob_score = 3.0 if bid_ask <= 0.85 else 0.0
+            reasons = [f"Extreme climax SHORT (RSI={rsi:.1f}, Stretch=+{stretch_up_pct:.2f}%, Vol={vol_ratio:.1f}x)"]
+
+            if getattr(self.cfg, 'ENABLE_FUTURES_CONFIRMATION', True) and hasattr(self.exchange, 'get_futures_sentiment'):
+                try:
+                    f_sent = self.exchange.get_futures_sentiment(symbol, period=tf)
+                except Exception:
+                    f_sent = None
+                if f_sent and f_sent.get('available'):
+                    fund_pct = float(f_sent.get('funding_pct', 0.0) or 0.0)
+                    # Never short when funding is deeply negative (trapped shorts fueling an active short squeeze!)
+                    if fund_pct < -0.03:
+                        log.info(f"[SCANNER] {symbol} ({tf}) SHORT skipped - negative funding squeeze risk ({fund_pct:+.4f}%)")
+                        return None
+                    if fund_pct >= 0.03:
+                        ob_score += 3.0
+                        reasons.append(f"Crowded long funding ({fund_pct:+.3f}%)")
+
+            raw_score = ema_score + rsi_score + vol_score + ob_score
+            return ScanResult(
+                symbol=symbol,
+                score=raw_score,
+                raw_score=raw_score,
+                pump_penalty=0.0,
+                reason=", ".join(reasons),
+                close_price=curr_market_price,
+                rsi=rsi,
+                volume_ratio=vol_ratio,
+                pct_change_24h=pct_24h,
+                atr=atr_val,
+                breakout_atr_ratio=round(stretch_up_pct / atr_pct, 3) if atr_pct > 0 else 0.0,
+                bid_ask_ratio=round(bid_ask, 2),
+                last_closed_time=last_closed_time,
+                ema_score=ema_score,
+                rsi_score=rsi_score,
+                vol_score=vol_score,
+                breakout_score=0.0,
+                ob_score=ob_score,
+                timeframe=tf,
+                side="SHORT",
+            )
+        except Exception as e:
+            log.warning(f"[SCANNER SHORT ERROR] Failed to analyze {symbol}: {e}")
+            return None
 
     def _analyze_symbol_tf(self, symbol: str, tf: str) -> Optional[ScanResult]:
         try:

@@ -23,7 +23,12 @@ def main():
     print("      BINANCE API KEY & PERMISSIONS DIAGNOSTIC")
     print("=" * 60)
 
-    mode = "TESTNET" if getattr(cfg, 'USE_TESTNET', False) else "LIVE SPOT"
+    is_futures = str(getattr(cfg, 'TRADING_MARKET', 'spot') or 'spot').lower() == 'futures'
+    is_testnet = getattr(cfg, 'USE_TESTNET', False)
+    if is_futures:
+        mode = "FUTURES TESTNET (USD-M)" if is_testnet else f"LIVE USD-M FUTURES ({getattr(cfg, 'FUTURES_LEVERAGE', 2)}x {getattr(cfg, 'FUTURES_MARGIN_TYPE', 'ISOLATED')})"
+    else:
+        mode = "SPOT TESTNET" if is_testnet else "LIVE SPOT"
     try:
         git_rev = subprocess.check_output(['git', 'log', '-n', '1', '--oneline'], stderr=subprocess.DEVNULL, text=True).strip()
     except Exception:
@@ -35,7 +40,14 @@ def main():
     print(f"[*] Git Version        : {git_rev}")
     print(f"[*] Target Environment : {mode}")
     print("\n--- Active Trading & Risk Settings (.env + config.py) ---")
-    print(f"  MAX_TRADE_USDT       : {size_desc}")
+    print(f"  TRADING_MARKET       : {getattr(cfg, 'TRADING_MARKET', 'spot').upper()}")
+    if is_futures:
+        print(f"  FUTURES_LEVERAGE     : {getattr(cfg, 'FUTURES_LEVERAGE', 2)}x ({getattr(cfg, 'FUTURES_MARGIN_TYPE', 'ISOLATED')})")
+        print(f"  FUTURES_DIRECTION    : {getattr(cfg, 'FUTURES_DIRECTION', 'both')} (Short min vol: ${float(getattr(cfg, 'FUTURES_SHORT_MIN_VOLUME_USDT', 50000000)):,.0f})")
+        print(f"  STATE_FILES          : {getattr(cfg, 'POSITIONS_FILE', 'positions_futures.json')} / {getattr(cfg, 'TRADE_LOG_FILE', 'trade_log_futures.json')}")
+    lev_cfg = int(getattr(cfg, 'FUTURES_LEVERAGE', 2) or 2)
+    fut_notional_note = f" (margin per slot -> ${max_t * lev_cfg:.2f} notional)" if (is_futures and max_t > 0) else ""
+    print(f"  MAX_TRADE_USDT       : {size_desc}{fut_notional_note}")
     print(f"  USE_RISK_BASED_SIZING: {'ON (' + str(getattr(cfg, 'MAX_RISK_PER_TRADE_PCT', 2.5)) + '% max risk/trade)' if rbs_on else 'OFF'}")
     print(f"  MAX_OPEN_TRADES      : {getattr(cfg, 'MAX_OPEN_TRADES', 1)}")
     print(f"  USE_LIMIT_MAKER_ENTRY: {'ON (' + str(getattr(cfg, 'LIMIT_MAKER_WAIT_SEC', 6.0)) + 's best-bid chase -> Market)' if lm_on else 'OFF (Market only)'}")
@@ -57,6 +69,27 @@ def main():
 
     try:
         client = Client(api_key, api_secret, testnet=getattr(cfg, 'USE_TESTNET', False))
+
+        if is_futures:
+            f_time = client.futures_time()
+            print(f"[+] Futures Time Check : OK ({f_time['serverTime']})")
+            f_acct = client.futures_account()
+            can_trade_fut = f_acct.get('canTrade', True)
+            pm = client.futures_get_position_mode()
+            dual_side = bool((pm or {}).get('dualSidePosition', False))
+            print("\n--- USD-M Futures Account Status ---")
+            print(f"  Futures Trading      : {'YES' if can_trade_fut else 'NO [!] (Enable Futures in Binance API Management)'}")
+            print(f"  Position Mode        : {'HEDGE MODE [!] (Bot will switch to One-Way when flat)' if dual_side else 'ONE-WAY MODE (OK)'}")
+            print(f"  Total Wallet Balance : ${float(f_acct.get('totalWalletBalance', 0) or 0):.2f} USDT")
+            print(f"  Total Margin Equity  : ${float(f_acct.get('totalMarginBalance', 0) or 0):.2f} USDT")
+            print(f"  Available Margin     : ${float(f_acct.get('availableBalance', 0) or 0):.2f} USDT")
+            print("\n" + "=" * 60)
+            if can_trade_fut:
+                print("[SUCCESS] API Key is valid and authorized for USD-M Futures trading!")
+            else:
+                print("[WARNING] API Key connected, but FUTURES TRADING is disabled on Binance.")
+            print("=" * 60)
+            return
 
         # Check server time
         server_time = client.get_server_time()
