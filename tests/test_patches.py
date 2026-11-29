@@ -3591,6 +3591,20 @@ class TestHardeningRegressionSuite(InTempDir):
         # Remaining risk budget = $3.60 (6% of $60) - $2.88 = $0.72! With SL=0.9125 (8.75% stop), notional = $0.72 / 0.0875 = ~$8.23 (NOT uncapped $32.91!)
         self.assertLessEqual(sent_notional[-1], 9.0)
 
+        # 4. Startup / Restart Telegram notification displays Market Mode, Equity, Free USDT, and Open Trades!
+        from notifier import TelegramNotifier
+        tn_start = TelegramNotifier(cfg)
+        startup_cards = []
+        tn_start.send = lambda msg, parse_mode=None: startup_cards.append(msg) or True
+        eng_cap.notifier = tn_start
+        eng_cap.send_startup_notification()
+        self.assertEqual(len(startup_cards), 1)
+        self.assertIn("RESTARTED & ONLINE", startup_cards[0])
+        self.assertIn("USDⓈ-M Futures (3x/5x A+ ISOLATED | BOTH)", startup_cards[0])
+        self.assertIn("Free: $35.00", startup_cards[0])
+        self.assertIn("SOLUSDT LONG", startup_cards[0])
+        self.assertIn("ADAUSDT LONG", startup_cards[0])
+
 
 if __name__ == "__main__":
     unittest.main()

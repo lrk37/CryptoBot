@@ -69,6 +69,7 @@ class ScannerEngine:
         self._curr_high_scores: dict[str, dict] = {}
         self._pending_buys: dict[str, dict] = {}
         self._in_flight_buys: set[str] = set()
+        self._loaded_existing_state: bool = False
 
         self._load_scanner_state()
         self.sync_active_symbols()
@@ -678,6 +679,56 @@ class ScannerEngine:
             except Exception as e:
                 log.warning(f"[CHART LOGGER] Entry chart failed: {e}")
         return True
+
+    def send_startup_notification(self):
+        """Send a Telegram status card on bot start/restart with market mode, balances, open slots, and record."""
+        if not getattr(cfg, 'ENABLE_STARTUP_NOTIFICATION', True):
+            return
+        if not hasattr(self.notifier, 'startup_heartbeat'):
+            return
+        try:
+            free_usdt = float(self.exchange.get_usdt_balance() or 0.0)
+            pos_symbols = self.risk_mgr.all_position_symbols()
+            pos_qty = {}
+            pos_fallback = {}
+            open_labels = []
+            is_fut = self._is_futures()
+            for s in pos_symbols:
+                p_ = self.risk_mgr.get_position(s)
+                if p_:
+                    pos_qty[s] = p_.quantity
+                    if p_.entry_price > 0:
+                        pos_fallback[s] = p_.entry_price
+                    side_lbl = f" {getattr(p_, 'side', 'LONG')}" if is_fut else ""
+                    open_labels.append(f"{s}{side_lbl}")
+            portfolio_val = free_usdt
+            if hasattr(self.exchange, 'get_portfolio_value'):
+                try:
+                    pv = float(self.exchange.get_portfolio_value(
+                        symbols=pos_symbols, quantities=pos_qty, fallback_prices=pos_fallback
+                    ) or 0.0)
+                except TypeError:
+                    pv = float(self.exchange.get_portfolio_value(symbols=pos_symbols, quantities=pos_qty) or 0.0)
+                if pv > 0:
+                    portfolio_val = pv
+            peak_val = float(getattr(self.risk_mgr, 'peak_balance', None) or portfolio_val)
+            stats = self.risk_mgr.get_expectancy_stats() if hasattr(self.risk_mgr, 'get_expectancy_stats') else {}
+            loss_fn = getattr(cfg, 'LOSS_STATE_FILE', 'loss_state.json')
+            is_restart = bool(self._loaded_existing_state or Path(loss_fn).exists() or len(open_labels) > 0)
+            self.notifier.startup_heartbeat(
+                portfolio_val=portfolio_val,
+                free_usdt=free_usdt,
+                peak_val=peak_val,
+                open_positions=open_labels,
+                stats=stats,
+                is_restart=is_restart,
+            )
+            log.info(
+                f"[STARTUP HEARTBEAT] Sent ({'RESTART' if is_restart else 'START'}) | "
+                f"Equity=${portfolio_val:.2f} (Free=${free_usdt:.2f}) | Open={len(open_labels)}"
+            )
+        except Exception as e:
+            log.warning(f"[STARTUP HEARTBEAT ERROR] {e}")
 
     def _maybe_send_daily_heartbeat(self, portfolio_val: float):
         if not getattr(cfg, 'ENABLE_DAILY_HEARTBEAT', False):
@@ -1776,6 +1827,7 @@ class ScannerEngine:
         try:
             state_fn = getattr(cfg, 'SCANNER_STATE_FILE', 'scanner_state.json')
             if Path(state_fn).exists():
+                self._loaded_existing_state = True
                 now = time.time()
                 with open(state_fn, 'r', encoding='utf-8') as f:
                     data = json.load(f)
@@ -1851,6 +1903,7 @@ def main():
     engine._check_bnb_reserve()
 
     engine.start()
+    engine.send_startup_notification()
 
     log.info("Bot running - Scanner Engine active. Press Ctrl+C to exit.")
 

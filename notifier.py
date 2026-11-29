@@ -19,6 +19,7 @@ def _escape_md2(text: str) -> str:
 
 class TelegramNotifier:
     def __init__(self, cfg):
+        self.cfg = cfg
         self.enabled = cfg.ENABLE_TELEGRAM
         self.token = cfg.TELEGRAM_TOKEN
         self.chat_id = cfg.TELEGRAM_CHAT_ID
@@ -175,7 +176,66 @@ class TelegramNotifier:
             text = text.removeprefix("⚠️").lstrip()
         return self.send(f"⚠️ {text}")
 
+    def _format_mode_summary(self) -> tuple[str, str]:
+        c = getattr(self, 'cfg', None)
+        is_fut = str(getattr(c, 'TRADING_MARKET', 'spot') or 'spot').lower() == 'futures'
+        testnet = bool(getattr(c, 'USE_TESTNET', False))
+        if is_fut:
+            lev = int(getattr(c, 'FUTURES_LEVERAGE', 3) or 3)
+            ap_on = bool(getattr(c, 'ENABLE_CONVICTION_SIZING', True))
+            ap_lev = int(getattr(c, 'FUTURES_APLUS_LEVERAGE', 5) or 5)
+            lev_lbl = f"{lev}x/{ap_lev}x A+" if (ap_on and ap_lev > lev) else f"{lev}x"
+            mtype = str(getattr(c, 'FUTURES_MARGIN_TYPE', 'ISOLATED') or 'ISOLATED').upper()
+            fdir = str(getattr(c, 'FUTURES_DIRECTION', 'both') or 'both').upper()
+            env_tag = " [TESTNET]" if testnet else ""
+            mode_str = f"USDⓈ-M Futures ({lev_lbl} {mtype} | {fdir}){env_tag}"
+        else:
+            env_tag = " [TESTNET]" if testnet else " [LIVE]"
+            mode_str = f"Binance Spot (1x | LONG ONLY){env_tag}"
+        cta_on = bool(getattr(c, 'ENABLE_CTA_TREND_ENGINE', True))
+        engines_str = "4h CTA Trend + 15m/1h Sniper" if cta_on else "15m/1h Capitulation Sniper"
+        return mode_str, engines_str
+
+    def startup_heartbeat(
+        self,
+        portfolio_val: float,
+        free_usdt: float,
+        peak_val: float,
+        open_positions: list[str] = None,
+        stats: dict = None,
+        is_restart: bool = False,
+    ) -> bool:
+        c = getattr(self, 'cfg', None)
+        mode_str, engines_str = self._format_mode_summary()
+        max_open = int(getattr(c, 'MAX_OPEN_TRADES', 1) or 1)
+        open_cap = float(getattr(c, 'MAX_TOTAL_OPEN_RISK_PCT', 6.0) or 6.0)
+        max_dd = float(getattr(c, 'MAX_TOTAL_DRAWDOWN_PCT', 12.0) or 12.0)
+        wins = int((stats or {}).get('wins', 0))
+        losses = int((stats or {}).get('losses', 0))
+        wr = float((stats or {}).get('win_rate_pct', 0.0))
+        net = float((stats or {}).get('net_pnl_usdt', 0.0))
+        pf = float((stats or {}).get('profit_factor', 0.0))
+        open_list = list(open_positions or [])
+        open_detail = f"{len(open_list)} / {max_open}" + (f" ({', '.join(open_list)})" if open_list else "")
+        header = "🔄 CRYPTOBOT RESTARTED & ONLINE" if is_restart else "🚀 CRYPTOBOT STARTED & ONLINE"
+        div = "━━━━━━━━━━━━━━━━━━━━━━"
+        msg = (
+            f"{header}\n"
+            f"{div}\n"
+            f"⚙️ Mode:        {mode_str}\n"
+            f"🧠 Engines:     {engines_str}\n"
+            f"💼 Equity:      ${portfolio_val:.2f} USDT (Free: ${free_usdt:.2f} | Peak: ${peak_val:.2f})\n"
+            f"🛡 Risk Limits: {open_cap:.1f}% Open Risk | {max_dd:.1f}% Max DD\n"
+            f"📂 Open Trades: {open_detail}\n"
+            f"📊 Win Record:  {wins}W - {losses}L ({wr:.1f}% WR | PF: {pf:.2f})\n"
+            f"💵 Net Profit:  ${net:+.2f} USDT\n"
+            f"🕒 Started At:  {self._format_ts()}\n"
+            f"{div}"
+        )
+        return self.send(msg)
+
     def daily_heartbeat(self, portfolio_val: float, peak_val: float, open_count: int, stats: dict):
+        mode_str, _ = self._format_mode_summary()
         wins = int((stats or {}).get('wins', 0))
         losses = int((stats or {}).get('losses', 0))
         wr = float((stats or {}).get('win_rate_pct', 0.0))
@@ -186,6 +246,7 @@ class TelegramNotifier:
         msg = (
             f"💓 CRYPTOBOT DAILY HEARTBEAT\n"
             f"{div}\n"
+            f"⚙️ Mode:        {mode_str}\n"
             f"💼 Equity:      ${portfolio_val:.2f} USDT (Peak: ${peak_val:.2f})\n"
             f"📂 Open Trades: {open_count}\n"
             f"📊 Win Record:  {wins}W - {losses}L ({wr:.1f}% WR | PF: {pf:.2f})\n"

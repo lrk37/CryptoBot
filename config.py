@@ -219,6 +219,7 @@ SCANNER_STATE_FILE = os.getenv('SCANNER_STATE_FILE', 'scanner_state_futures.json
 
 # --- 8. Telegram & Logging ---
 ENABLE_TELEGRAM = os.getenv('ENABLE_TELEGRAM', 'False').lower() in ('true', '1', 't')
+ENABLE_STARTUP_NOTIFICATION = os.getenv('ENABLE_STARTUP_NOTIFICATION', 'True').lower() in ('true', '1', 't')
 ENABLE_DAILY_HEARTBEAT = True    # Send once-daily Telegram status & expectancy summary
 TELEGRAM_SEND_CHARTS = True      # Automatically attach Entry/Exit PNG chart snapshots to Telegram
 TELEGRAM_TOKEN = os.getenv('TELEGRAM_TOKEN', '')
