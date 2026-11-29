@@ -32,6 +32,10 @@ class BinanceConnector:
     def __init__(self, cfg):
         self.cfg = cfg
         self.client = Client(cfg.API_KEY, cfg.API_SECRET, testnet=cfg.USE_TESTNET)
+        if getattr(cfg, 'USE_TESTNET', False):
+            demo_url = str(getattr(cfg, 'FUTURES_TESTNET_URL', 'https://demo-fapi.binance.com/fapi') or '').strip().rstrip('/')
+            if demo_url:
+                self.client.FUTURES_TESTNET_URL = demo_url
         recv_win = int(getattr(cfg, 'RECV_WINDOW_MS', 10000) or 10000)
         self.client.recvWindow = recv_win
         if hasattr(self.client, '_get_request_kwargs'):
@@ -337,9 +341,9 @@ class BinanceConnector:
         ])
         df['open_time'] = pd.to_datetime(df['open_time'], unit='ms', utc=True)
         df.set_index('open_time', inplace=True)
-        for c in ('open', 'high', 'low', 'close', 'volume', 'quote_vol'):
+        for c in ('open', 'high', 'low', 'close', 'volume', 'quote_vol', 'tb_base'):
             df[c] = df[c].astype(float)
-        return df[['open', 'high', 'low', 'close', 'volume', 'quote_vol']]
+        return df[['open', 'high', 'low', 'close', 'volume', 'quote_vol', 'tb_base']]
 
     def get_price(self, symbol):
         t = self._retry(self.client.get_symbol_ticker, symbol=symbol)
@@ -1381,6 +1385,10 @@ class BinanceFuturesConnector(BinanceConnector):
     def __init__(self, cfg):
         self.cfg = cfg
         self.client = Client(cfg.API_KEY, cfg.API_SECRET, testnet=cfg.USE_TESTNET)
+        if getattr(cfg, 'USE_TESTNET', False):
+            demo_url = str(getattr(cfg, 'FUTURES_TESTNET_URL', 'https://demo-fapi.binance.com/fapi') or '').strip().rstrip('/')
+            if demo_url:
+                self.client.FUTURES_TESTNET_URL = demo_url
         recv_win = int(getattr(cfg, 'RECV_WINDOW_MS', 10000) or 10000)
         self.client.recvWindow = recv_win
         if hasattr(self.client, '_get_request_kwargs'):
@@ -1569,9 +1577,9 @@ class BinanceFuturesConnector(BinanceConnector):
         ])
         df['open_time'] = pd.to_datetime(df['open_time'], unit='ms', utc=True)
         df.set_index('open_time', inplace=True)
-        for c in ('open', 'high', 'low', 'close', 'volume', 'quote_vol'):
+        for c in ('open', 'high', 'low', 'close', 'volume', 'quote_vol', 'tb_base'):
             df[c] = df[c].astype(float)
-        return df[['open', 'high', 'low', 'close', 'volume', 'quote_vol']]
+        return df[['open', 'high', 'low', 'close', 'volume', 'quote_vol', 'tb_base']]
 
     def get_price(self, symbol):
         t = self._retry(self.client.futures_symbol_ticker, symbol=symbol)
@@ -2056,19 +2064,42 @@ class BinanceFuturesConnector(BinanceConnector):
     def market_sell(self, symbol, quantity, client_oid: str = None):
         return self.close_position_market(symbol, quantity, side='LONG', client_oid=client_oid)
 
+    def _cancel_algo_open_orders(self, symbol: str) -> bool:
+        """Cancel open conditional Algo orders (`DELETE /fapi/v1/algoOpenOrders`) when supported."""
+        if not hasattr(self.client, '_request_futures_api'):
+            return True
+        try:
+            self._retry(
+                self.client._request_futures_api,
+                'delete',
+                'algoOpenOrders',
+                True,
+                data={'symbol': symbol},
+            )
+            return True
+        except BinanceAPIException as e:
+            if getattr(e, 'code', None) in (-2011, -2013) or getattr(e, 'status_code', None) == 404:
+                return True
+            log.warning(f"Failed cancelling Futures algoOpenOrders for {symbol}: {e}")
+            return False
+        except Exception as e:
+            log.debug(f"algoOpenOrders cancel skipped for {symbol}: {e}")
+            return True
+
     def cancel_open_orders(self, symbol):
+        ok_std = True
         try:
             self._retry(self.client.futures_cancel_all_open_orders, symbol=symbol)
             log.info(f"[FUTURES ORDERS] Cancelled open orders for {symbol}")
-            return True
         except BinanceAPIException as e:
-            if getattr(e, 'code', None) == -2011:
-                return True
-            log.warning(f"Failed to cancel Futures open orders for {symbol}: {e}")
-            return False
+            if getattr(e, 'code', None) != -2011:
+                log.warning(f"Failed to cancel Futures open orders for {symbol}: {e}")
+                ok_std = False
         except Exception as e:
             log.warning(f"Failed to cancel Futures open orders for {symbol}: {e}")
-            return False
+            ok_std = False
+        ok_algo = self._cancel_algo_open_orders(symbol)
+        return ok_std and ok_algo
 
     def get_open_orders(self, symbol):
         try:
@@ -2084,8 +2115,31 @@ class BinanceFuturesConnector(BinanceConnector):
             log.warning(f"Failed to get Futures open orders for {symbol}: {e}")
             return None
 
+    def _create_algo_conditional(self, symbol: str, side: str, order_type: str, trigger_price_str: str):
+        """Submit conditional order via Binance's dedicated `POST /fapi/v1/algoOrder` endpoint."""
+        return self._retry(
+            self.client._request_futures_api,
+            'post',
+            'algoOrder',
+            True,
+            data={
+                'algoType': 'CONDITIONAL',
+                'symbol': symbol,
+                'side': side,
+                'type': order_type,
+                'triggerPrice': trigger_price_str,
+                'closePosition': 'true',
+                'workingType': 'MARK_PRICE',
+                'priceProtect': 'TRUE',
+            },
+        )
+
     def create_oco_sell(self, symbol, quantity, take_profit, stop_loss, side: str = 'LONG'):
-        """Place exchange-native MARK_PRICE STOP_MARKET + TAKE_PROFIT_MARKET protective bracket on USD-M Futures."""
+        """Place exchange-native MARK_PRICE STOP_MARKET + TAKE_PROFIT_MARKET protective bracket on USD-M Futures.
+
+        Uses Binance's current `POST /fapi/v1/algoOrder` Algo Conditional Service first, with automatic
+        fallback to legacy `futures_create_order` (`/fapi/v1/order`) for older endpoints/test doubles.
+        """
         self._last_oco_filter_rejected = False
         side_norm = str(side or 'LONG').upper()
         close_side = 'SELL' if side_norm == 'LONG' else 'BUY'
@@ -2102,6 +2156,35 @@ class BinanceFuturesConnector(BinanceConnector):
             return None
 
         log.info(f"[FUTURES BRACKET] Submitting {close_side} SL/TP for {symbol} ({side_norm}) | TP: {tp_str} | SL: {sl_str} (MARK_PRICE)")
+
+        # 1. Preferred path: Binance USD-M Algo Order API (`POST /fapi/v1/algoOrder`)
+        if hasattr(self.client, '_request_futures_api'):
+            sl_algo = None
+            try:
+                sl_algo = self._create_algo_conditional(symbol, close_side, 'STOP_MARKET', sl_str)
+                tp_algo = self._create_algo_conditional(symbol, close_side, 'TAKE_PROFIT_MARKET', tp_str)
+                sl_aid = (sl_algo or {}).get('algoId')
+                tp_aid = (tp_algo or {}).get('algoId')
+                if sl_aid is not None and tp_aid is not None:
+                    bracket_id = f"ALGO:{sl_aid}:{tp_aid}"
+                    log.info(f"[FUTURES ALGO BRACKET SUCCESS] {symbol} protected on exchange ({bracket_id})")
+                    return {'orderListId': bracket_id, 'sl_algo_id': sl_aid, 'tp_algo_id': tp_aid}
+                self._cancel_algo_open_orders(symbol)
+            except BinanceAPIException as e:
+                if sl_algo is not None:
+                    self._cancel_algo_open_orders(symbol)
+                if getattr(e, 'code', None) == -1013:
+                    self._last_oco_filter_rejected = True
+                    return None
+                if getattr(e, 'status_code', None) not in (404, 400):
+                    log.warning(f"[FUTURES ALGO BRACKET FAILED] {symbol}: {e}")
+                    return None
+            except Exception as e:
+                if sl_algo is not None:
+                    self._cancel_algo_open_orders(symbol)
+                log.debug(f"[FUTURES ALGO BRACKET] Falling back to standard order API for {symbol}: {e}")
+
+        # 2. Fallback path: `futures_create_order` (`/fapi/v1/order`)
         sl_order = None
         try:
             sl_order = self._retry(
@@ -2145,9 +2228,91 @@ class BinanceFuturesConnector(BinanceConnector):
             log.warning(f"[FUTURES BRACKET FAILED] Could not place SL/TP for {symbol}: {e}")
             return None
 
+    def _reconcile_algo_bracket(self, symbol: str, order_list_id: str, id_parts: list) -> dict:
+        """Reconcile an `ALGO:sl_aid:tp_aid` conditional bracket via `GET /fapi/v1/algoOrder`."""
+        legs = []
+        had_api_ok = False
+        for pid in id_parts:
+            try:
+                aid_int = int(pid)
+            except ValueError:
+                return {'status': 'UNKNOWN', 'order_list_id': order_list_id}
+            try:
+                ao = self._retry(
+                    self.client._request_futures_api,
+                    'get',
+                    'algoOrder',
+                    True,
+                    data={'algoId': aid_int},
+                )
+                had_api_ok = True
+                if ao:
+                    legs.append(ao)
+            except BinanceAPIException as e:
+                if getattr(e, 'code', None) == -2013:
+                    had_api_ok = True
+                else:
+                    log.warning(f"Failed querying Futures algoOrder {aid_int} on {symbol}: {e}")
+            except Exception as e:
+                log.warning(f"Failed querying Futures algoOrder {aid_int} on {symbol}: {e}")
+
+        if not had_api_ok and not legs:
+            return {'status': 'UNKNOWN', 'order_list_id': order_list_id}
+        if not legs:
+            return {'status': 'NOT_FOUND', 'order_list_id': order_list_id, 'qty': 0.0}
+
+        triggered = [
+            o for o in legs
+            if str(o.get('algoStatus', '')).upper() in ('TRIGGERED', 'FINISHED', 'FILLED')
+        ]
+        if triggered:
+            if any(str(o.get('algoStatus', '')).upper() == 'NEW' for o in legs):
+                self._cancel_algo_open_orders(symbol)
+            winner = max(triggered, key=lambda o: int(o.get('updateTime') or o.get('origTime') or 0))
+            actual_oid = winner.get('actualOrderId')
+            exec_qty = 0.0
+            avg_px = float(winner.get('actualPrice') or winner.get('triggerPrice') or 0.0)
+            ts = int(winner.get('updateTime') or winner.get('origTime') or 0)
+            if actual_oid and str(actual_oid).strip() and hasattr(self.client, 'futures_get_order'):
+                try:
+                    real_ord = self._retry(self.client.futures_get_order, symbol=symbol, orderId=int(actual_oid))
+                    if isinstance(real_ord, dict):
+                        st_r = str(real_ord.get('status', '')).upper()
+                        if st_r in NON_TERMINAL_ORDER_STATUSES:
+                            return {'status': 'OPEN', 'order_list_id': order_list_id, 'qty': 0.0}
+                        exec_qty = float(real_ord.get('executedQty', 0) or 0)
+                        px_r = self.avg_fill_price(real_ord)
+                        if px_r > 0:
+                            avg_px = px_r
+                        ts = int(real_ord.get('updateTime') or ts or 0)
+                except Exception as e:
+                    log.warning(f"Failed fetching actualOrderId {actual_oid} on {symbol}: {e}")
+            if exec_qty <= 0:
+                exec_qty = float(winner.get('quantity') or 0.0)
+            return {
+                'status': 'FILLED',
+                'price': avg_px,
+                'qty': exec_qty if exec_qty > 0 else None,
+                'type': winner.get('orderType') or winner.get('type'),
+                'order_id': actual_oid or winner.get('algoId'),
+                'order_list_id': order_list_id,
+                'time': ts / 1000.0 if ts > 0 else None,
+            }
+
+        if any(str(o.get('algoStatus', '')).upper() == 'NEW' for o in legs):
+            return {'status': 'OPEN', 'order_list_id': order_list_id, 'qty': 0.0}
+
+        return {'status': 'CANCELED', 'order_list_id': order_list_id, 'qty': 0.0}
+
     def get_oco_fill(self, symbol: str, order_list_id, since_ms: int = 0) -> dict:
-        """Reconcile Futures protective bracket `'sl_oid:tp_oid'` and cancel sibling leg when one leg fills."""
+        """Reconcile Futures protective bracket (`'ALGO:sl:tp'` or `'sl:tp'`) and cancel sibling leg when one fills."""
         raw_id = str(order_list_id or '')
+        if raw_id.startswith('ALGO:'):
+            parts = [p.strip() for p in raw_id[5:].split(':') if p.strip()]
+            if not parts:
+                return {'status': 'UNKNOWN', 'order_list_id': order_list_id}
+            return self._reconcile_algo_bracket(symbol, raw_id, parts)
+
         parts = [p.strip() for p in raw_id.split(':') if p.strip()]
         if not parts:
             return {'status': 'UNKNOWN', 'order_list_id': order_list_id}

@@ -49,6 +49,8 @@ else:
     API_SECRET = os.getenv('BINANCE_API_SECRET', '')
 
 # --- 1b. USD-M Futures Mode Settings (Active only when TRADING_MARKET='futures') ---
+# Binance migrated Futures Demo Trading from testnet.binancefuture.com to demo-fapi.binance.com
+FUTURES_TESTNET_URL = os.getenv('FUTURES_TESTNET_URL', 'https://demo-fapi.binance.com/fapi').strip().rstrip('/')
 FUTURES_LEVERAGE = max(1, min(int(os.getenv('FUTURES_LEVERAGE', '2')), 10))
 FUTURES_MARGIN_TYPE = os.getenv('FUTURES_MARGIN_TYPE', 'ISOLATED').strip().upper()
 if FUTURES_MARGIN_TYPE not in ('ISOLATED', 'CROSSED'):

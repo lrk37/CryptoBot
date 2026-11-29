@@ -692,11 +692,16 @@ class MarketScanner:
                         max_fund = float(getattr(self.cfg, 'FUTURES_MAX_FUNDING_PCT', 0.05))
                         oi_flush_thr = float(getattr(self.cfg, 'FUTURES_OI_FLUSH_PCT', -1.5))
                         if oi_chg > max_oi_spike:
-                            log.info(
-                                f"[SCANNER] {symbol} ({tf}) skipped - Futures OI surging into dump "
-                                f"(OI={oi_chg:+.2f}% > +{max_oi_spike:.1f}%, short pile-on)"
-                            )
-                            return None
+                            # Confirm taker flow isn't aggressive dip-buying (>=55% taker buy) when tb_base is available
+                            taker_buy_ratio = 0.0
+                            if 'tb_base' in df_closed.columns and float(vol.iloc[-1]) > 0:
+                                taker_buy_ratio = float(df_closed['tb_base'].iloc[-1]) / float(vol.iloc[-1])
+                            if 'tb_base' not in df_closed.columns or taker_buy_ratio < 0.55:
+                                log.info(
+                                    f"[SCANNER] {symbol} ({tf}) skipped - Futures OI surging into dump "
+                                    f"(OI={oi_chg:+.2f}% > +{max_oi_spike:.1f}%, takerBuy={taker_buy_ratio:.0%}, short pile-on)"
+                                )
+                                return None
                         if fund_pct > max_fund:
                             log.info(
                                 f"[SCANNER] {symbol} ({tf}) skipped - Futures funding still overcrowded long "

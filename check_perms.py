@@ -69,6 +69,10 @@ def main():
 
     try:
         client = Client(api_key, api_secret, testnet=getattr(cfg, 'USE_TESTNET', False))
+        if is_futures and is_testnet:
+            demo_url = str(getattr(cfg, 'FUTURES_TESTNET_URL', 'https://demo-fapi.binance.com/fapi') or '').strip().rstrip('/')
+            if demo_url:
+                client.FUTURES_TESTNET_URL = demo_url
 
         if is_futures:
             f_time = client.futures_time()

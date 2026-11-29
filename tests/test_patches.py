@@ -3128,6 +3128,79 @@ class TestHardeningRegressionSuite(InTempDir):
         self.assertEqual(stats["wins"], 1)
         self.assertGreater(stats["net_pnl_usdt"], 1.35)  # ($100 - $97.50) * 0.60 - fees = ~+$1.44 USDT
 
+    def test_futures_algo_order_bracket_and_demo_fapi_url(self):
+        import exchange as ex_mod
+        bot, fc, _, _, nt, _, cfg = self._live_stack(
+            TRADING_MARKET="futures",
+            USE_TESTNET=True,
+            FUTURES_LEVERAGE=2,
+        )
+        fc.futures_time = lambda: {"serverTime": int(time.time() * 1000)}
+        fc.futures_get_position_mode = lambda: {"dualSidePosition": False}
+        fc.futures_exchange_info = lambda: {
+            "symbols": [{
+                "symbol": "ETHUSDT", "quoteAsset": "USDT", "contractType": "PERPETUAL", "status": "TRADING",
+                "filters": [
+                    {"filterType": "LOT_SIZE", "minQty": "0.001", "stepSize": "0.001"},
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "20.0"},
+                ],
+            }]
+        }
+        algo_store = {"next_aid": 9000, "algos": {}, "cancel_open_calls": 0}
+        fc.futures_get_order = lambda symbol, orderId=None, origClientOrderId=None: {
+            "orderId": orderId, "symbol": symbol, "status": "FILLED",
+            "executedQty": "0.100", "avgPrice": "2560.00", "cumQuote": "256.00",
+            "updateTime": int(time.time() * 1000),
+        }
+
+        def _req_fapi(method, path, signed=False, **kw):
+            data = kw.get("data") or {}
+            if method == "post" and path == "algoOrder":
+                algo_store["next_aid"] += 1
+                aid = algo_store["next_aid"]
+                rec = {
+                    "algoId": aid, "algoType": data.get("algoType"), "orderType": data.get("type"),
+                    "symbol": data.get("symbol"), "side": data.get("side"),
+                    "triggerPrice": data.get("triggerPrice"), "algoStatus": "NEW",
+                    "actualOrderId": "", "updateTime": int(time.time() * 1000),
+                }
+                algo_store["algos"][aid] = rec
+                return rec
+            if method == "get" and path == "algoOrder":
+                return algo_store["algos"].get(int(data["algoId"]))
+            if method == "delete" and path == "algoOpenOrders":
+                algo_store["cancel_open_calls"] += 1
+                for v in algo_store["algos"].values():
+                    if v["algoStatus"] == "NEW":
+                        v["algoStatus"] = "CANCELED"
+                return {"code": 200}
+            raise RuntimeError(f"Unexpected {method} {path}")
+
+        fc._request_futures_api = _req_fapi
+
+        with unittest.mock.patch.object(ex_mod, "Client", return_value=fc):
+            fut_conn = ex_mod.create_connector(cfg)
+        self.assertEqual(fc.FUTURES_TESTNET_URL, "https://demo-fapi.binance.com/fapi")
+
+        bracket = fut_conn.create_oco_sell("ETHUSDT", 0.100, 2560.0, 2440.0, side="LONG")
+        self.assertIsNotNone(bracket)
+        self.assertTrue(str(bracket["orderListId"]).startswith("ALGO:"))
+
+        # Initially OPEN
+        st_open = fut_conn.get_oco_fill("ETHUSDT", bracket["orderListId"])
+        self.assertEqual(st_open["status"], "OPEN")
+
+        # Trigger TP algo leg -> fetches actualOrderId fill & cancels sibling SL algo leg!
+        tp_aid = bracket["tp_algo_id"]
+        sl_aid = bracket["sl_algo_id"]
+        algo_store["algos"][tp_aid].update({"algoStatus": "TRIGGERED", "actualOrderId": "777123"})
+        st_fill = fut_conn.get_oco_fill("ETHUSDT", bracket["orderListId"])
+        self.assertEqual(st_fill["status"], "FILLED")
+        self.assertAlmostEqual(st_fill["price"], 2560.0, places=2)
+        self.assertEqual(st_fill["type"], "TAKE_PROFIT_MARKET")
+        self.assertEqual(algo_store["algos"][sl_aid]["algoStatus"], "CANCELED")
+
 
 if __name__ == "__main__":
     unittest.main()
