@@ -224,6 +224,7 @@ def collect_dashboard_state(base_dir: str = ".") -> dict:
         "server_time_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "mode": mode_str,
         "config": {
+            "max_open_trades": int(getattr(cfg, "MAX_OPEN_TRADES", 1) or 1),
             "max_trade_usdt": getattr(cfg, "MAX_TRADE_USDT", 20),
             "max_sl_pct": getattr(cfg, "SCANNER_MAX_STOP_LOSS_PCT", 5.0),
             "max_daily_loss_pct": getattr(cfg, "MAX_DAILY_LOSS", 6.0),
@@ -584,7 +585,8 @@ async function refreshState() {
 
     // Active Position
     const posCont = document.getElementById('active-pos-container');
-    document.getElementById('open-count').textContent = `${d.open_positions.length} / 1 Open`;
+    const maxSlots = (d.config && d.config.max_open_trades) || 1;
+    document.getElementById('open-count').textContent = `${d.open_positions.length} / ${maxSlots} Open`;
     if (d.open_positions.length === 0) {
       posCont.innerHTML = `<div style="padding:36px 16px;text-align:center;color:var(--muted);border:1px dashed var(--border);border-radius:12px;">
         🔍 Scanner active — waiting for next high-probability capitulation setup (Score &ge; ${d.config.min_score})
@@ -593,9 +595,10 @@ async function refreshState() {
       posCont.innerHTML = d.open_positions.map(p => {
         const pCls = p.unrealized_pct >= 0 ? 'pos' : 'neg';
         const sign = p.unrealized_pct >= 0 ? '+' : '';
+        const sideLbl = escHtml(p.side || 'LONG');
         return `<div class="pos-box">
           <div class="pos-header">
-            <div><span class="pos-sym">${escHtml(p.symbol)}</span> <span class="badge badge-test">${escHtml(p.timeframe)}</span></div>
+            <div><span class="pos-sym">${escHtml(p.symbol)}</span> <span class="badge badge-test">${sideLbl}</span> <span class="badge badge-test">${escHtml(p.timeframe)}</span></div>
             <div class="${pCls}" style="font-size:1.25rem;font-weight:800;">${sign}${p.unrealized_pct.toFixed(2)}% (${sign}$${p.unrealized_usdt.toFixed(2)})</div>
           </div>
           <div class="pos-stats">
@@ -632,9 +635,10 @@ async function refreshState() {
         const cls = netU >= 0 ? 'pos' : 'neg';
         const pillCls = netU >= 0 ? 'pill-win' : 'pill-loss';
         const ts = escHtml((t.timestamp || '').replace('T', ' ').slice(0, 19));
+        const tSide = t.side ? ` <span style="font-size:0.72rem;color:var(--muted);">[${escHtml(t.side)}]</span>` : '';
         return `<tr>
           <td style="color:var(--muted)">${ts}</td>
-          <td><b>${escHtml(t.symbol)}</b></td>
+          <td><b>${escHtml(t.symbol)}</b>${tSide}</td>
           <td>${fmtPx(t.entry_price)} &rarr; ${fmtPx(t.exit_price)}</td>
           <td class="${cls}"><b>${netP >= 0 ? '+' : ''}${netP.toFixed(2)}% (${netU >= 0 ? '+$' : '-$'}${Math.abs(netU).toFixed(2)})</b></td>
           <td>${Number(t.final_score || 0).toFixed(0)}</td>

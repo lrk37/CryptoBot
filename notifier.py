@@ -124,9 +124,18 @@ class TelegramNotifier:
         tf_tag = f" \\[`{timeframe}`\\]" if timeframe else ""
         open_str = self._format_ts(open_time)
         notional = float(price or 0.0) * float(qty or 0.0)
-        sl_pct = ((float(sl) - float(price)) / float(price) * 100.0) if price and price > 0 else 0.0
-        tp_pct = ((float(tp) - float(price)) / float(price) * 100.0) if price and price > 0 else 0.0
+        is_short_sig = ('SHORT' in str(side).upper()) or (str(side).upper() == 'SELL')
+        if price and price > 0:
+            sl_pct = ((float(price) - float(sl)) / float(price) * 100.0) if is_short_sig else ((float(sl) - float(price)) / float(price) * 100.0)
+            tp_pct = ((float(price) - float(tp)) / float(price) * 100.0) if is_short_sig else ((float(tp) - float(price)) / float(price) * 100.0)
+        else:
+            sl_pct, tp_pct = 0.0, 0.0
         div = "━━━━━━━━━━━━━━━━━━━━━━"
+        hold_line = (
+            "\u23f1 *Est\\. Hold:* `1d - 5d` \\(`Chandelier Trail`\\)"
+            if max_hold_hours <= 0
+            else f"\u23f1 *Est\\. Hold:* `30m - 3h` \\(Max `{max_hold_hours}h`\\)"
+        )
         msg = (
             f"\U0001f7e2 *{side_esc} SIGNAL EXECUTED* \U0001f7e2\n"
             f"`{div}`\n"
@@ -138,7 +147,7 @@ class TelegramNotifier:
             f"\U0001f6e1 *Stop\\-Loss:* `{self._fmt_px(sl)}` \\(`{sl_pct:+.2f}%`\\)\n"
             f"`{div}`\n"
             f"\U0001f552 *Opened:* `{open_str}`\n"
-            f"\u23f1 *Est\\. Hold:* `30m - 3h` \\(Max `{max_hold_hours}h`\\)"
+            f"{hold_line}"
         )
         self.send(msg, parse_mode='MarkdownV2')
 

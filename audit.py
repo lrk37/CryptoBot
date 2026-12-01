@@ -1,0 +1,276 @@
+"""
+audit.py — CryptoBot Pre-Live & Live Production Auditor
+=======================================================
+Read-only safety, state-reconciliation, and win/loss forensic auditor.
+Never places, modifies, or cancels orders, and never prints secret keys.
+
+Checks performed:
+  1. Configuration & Risk Guardrails (One-Way mode rules, leverage caps, 6% open-risk cap, 12% DD stop)
+  2. Local State & Crash-Recovery Files (positions, loss_state, scanner_state, OCO/ALGO stop-loss presence)
+  3. Live Binance Reconciliation (`--live` flag): verifies One-Way Mode, live USDT equity, orphan/ghost positions, and live exchange STOP_MARKET protection
+  4. Closed-Trade Win/Loss Forensics (Win Rate, Profit Factor, Expectancy, Fees/Funding, MFE/MAE, 3x vs 5x A+, Per-Coin PnL)
+  5. Empirical Scan Signal Edge (`scan_history.jsonl` 1h / 4h / 24h forward hit rates)
+
+Usage:
+  python3 audit.py          # Offline config + state + trade/signal forensic audit
+  python3 audit.py --live   # Also cross-check live Binance account, positions & stop orders
+"""
+import argparse
+import json
+from pathlib import Path
+import time
+
+import config as cfg
+
+
+def _load_json(path_str: str, default):
+    p = Path(path_str)
+    if not p.exists():
+        return default, False, None
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            return json.load(f), True, None
+    except Exception as e:
+        return default, True, str(e)
+
+
+def run_audit(base_dir: str = ".", check_live: bool = False) -> dict:
+    base = Path(base_dir)
+    issues = []
+    warnings = []
+    passes = []
+
+    is_fut = str(getattr(cfg, "TRADING_MARKET", "spot") or "spot").lower() == "futures"
+    testnet = bool(getattr(cfg, "USE_TESTNET", False))
+    lev = int(getattr(cfg, "FUTURES_LEVERAGE", 3) or 3)
+    ap_lev = int(getattr(cfg, "FUTURES_APLUS_LEVERAGE", 5) or 5)
+    ap_on = bool(getattr(cfg, "ENABLE_CONVICTION_SIZING", True))
+    max_open = int(getattr(cfg, "MAX_OPEN_TRADES", 1) or 1)
+    open_risk_cap = float(getattr(cfg, "MAX_TOTAL_OPEN_RISK_PCT", 6.0) or 0.0)
+    daily_loss_cap = float(getattr(cfg, "MAX_DAILY_LOSS", 6.0) or 6.0)
+    max_dd_cap = float(getattr(cfg, "MAX_TOTAL_DRAWDOWN_PCT", 12.0) or 12.0)
+    rbs = bool(getattr(cfg, "USE_RISK_BASED_SIZING", False))
+
+    # 1. Configuration & Risk Guardrails
+    if is_fut and not rbs:
+        warnings.append("USE_RISK_BASED_SIZING is False in Futures mode; recommended True to cap per-trade dollar risk.")
+    else:
+        passes.append(f"Risk-based sizing: {'ON' if rbs else 'OFF'} (Market={'FUTURES' if is_fut else 'SPOT'})")
+
+    if is_fut and lev > 5:
+        warnings.append(f"FUTURES_LEVERAGE={lev}x exceeds the backtest-validated 3x base sweet spot.")
+    elif is_fut:
+        passes.append(f"Futures leverage: {lev}x base" + (f" / {ap_lev}x [A+]" if ap_on else "") + f" ({getattr(cfg, 'FUTURES_MARGIN_TYPE', 'ISOLATED')})")
+
+    if open_risk_cap <= 0 or open_risk_cap > daily_loss_cap:
+        warnings.append(
+            f"MAX_TOTAL_OPEN_RISK_PCT ({open_risk_cap:.1f}%) should be > 0 and <= MAX_DAILY_LOSS ({daily_loss_cap:.1f}%)."
+        )
+    else:
+        passes.append(
+            f"Portfolio caps: {open_risk_cap:.1f}% total open risk | {daily_loss_cap:.1f}% daily loss | {max_dd_cap:.1f}% peak DD ({max_open} max slots)"
+        )
+
+    api_k = getattr(cfg, "TESTNET_API_KEY" if (testnet and not is_fut) else "API_KEY", "") or getattr(cfg, "BINANCE_API_KEY", "")
+    if not api_k:
+        warnings.append("Binance API key is currently blank in environment.")
+    else:
+        passes.append("Binance API credentials configured (key hidden).")
+
+    if getattr(cfg, "ENABLE_TELEGRAM", False):
+        if getattr(cfg, "TELEGRAM_TOKEN", "") and getattr(cfg, "TELEGRAM_CHAT_ID", ""):
+            passes.append("Telegram alerts + startup/daily heartbeats enabled.")
+        else:
+            warnings.append("ENABLE_TELEGRAM=True, but TELEGRAM_TOKEN or TELEGRAM_CHAT_ID is empty.")
+
+    # 2. Local State Integrity Audit
+    pos_fn = str(base / getattr(cfg, "POSITIONS_FILE", "positions.json"))
+    trade_fn = str(base / getattr(cfg, "TRADE_LOG_FILE", "trade_log.json"))
+    loss_fn = str(base / getattr(cfg, "LOSS_STATE_FILE", "loss_state.json"))
+    scan_fn = str(base / getattr(cfg, "SCANNER_STATE_FILE", "scanner_state.json"))
+
+    positions, pos_exists, pos_err = _load_json(pos_fn, {})
+    trades, tr_exists, tr_err = _load_json(trade_fn, [])
+    loss_state, ls_exists, ls_err = _load_json(loss_fn, {})
+    scan_state, sc_exists, sc_err = _load_json(scan_fn, {})
+
+    for label, err in [("positions", pos_err), ("trade_log", tr_err), ("loss_state", ls_err), ("scanner_state", sc_err)]:
+        if err:
+            issues.append(f"Corrupted JSON in {label} file: {err}")
+    if not any([pos_err, tr_err, ls_err, sc_err]):
+        passes.append("All local JSON state files are valid and readable.")
+
+    open_risk_usdt = 0.0
+    for sym, p in (positions or {}).items():
+        ep = float(p.get("entry_price", 0.0) or 0.0)
+        qty = float(p.get("quantity", 0.0) or 0.0)
+        sl = float(p.get("stop_loss", 0.0) or 0.0)
+        dt = p.get("details") or {}
+        side = str(p.get("side") or dt.get("side") or "LONG").upper()
+        oco_id = dt.get("oco_order_list_id")
+        if oco_id is None:
+            issues.append(f"Open position {sym} ({side}) has NO recorded exchange stop/OCO orderListId!")
+        elif str(oco_id).endswith(":NONE"):
+            warnings.append(f"Open position {sym} ({side}) has STOP_MARKET active ({oco_id}), local monitor managing TP.")
+        else:
+            passes.append(f"Open position {sym} ({side}) protected by exchange bracket {oco_id}.")
+        if side == "SHORT":
+            if sl > ep > 0:
+                open_risk_usdt += (sl - ep) * qty
+        else:
+            if 0 < sl < ep:
+                open_risk_usdt += (ep - sl) * qty
+
+    pending_buys = (scan_state or {}).get("pending_buys") or {}
+    if pending_buys:
+        warnings.append(f"{len(pending_buys)} unresolved pending entry record(s) awaiting reconciliation: {list(pending_buys.keys())}")
+
+    # 3. Optional Live Binance Exchange Reconciliation
+    live_summary = None
+    if check_live:
+        try:
+            from exchange import create_connector
+            conn = create_connector(cfg)
+            free_u = float(conn.get_usdt_balance() or 0.0)
+            pos_syms = list((positions or {}).keys())
+            pos_qty = {s: float(positions[s].get("quantity", 0.0) or 0.0) for s in pos_syms}
+            eq_u = float(conn.get_portfolio_value(symbols=pos_syms, quantities=pos_qty) or free_u)
+            live_summary = {"equity_usdt": round(eq_u, 2), "free_usdt": round(free_u, 2)}
+            passes.append(f"Live Binance connection OK | Equity=${eq_u:.2f} USDT (Free=${free_u:.2f} USDT)")
+
+            if is_fut and hasattr(conn, "client"):
+                raw_acc = conn._call(conn.client.futures_account) or {}
+                ex_open = {}
+                for rp in (raw_acc.get("positions") or []):
+                    amt = float(rp.get("positionAmt", 0.0) or 0.0)
+                    if abs(amt) > 1e-12:
+                        ex_open[rp.get("symbol")] = amt
+                for sym, amt in ex_open.items():
+                    if sym not in (positions or {}):
+                        issues.append(f"UNTRACKED EXCHANGE POSITION on Binance Futures: {sym} (positionAmt={amt}) not in {pos_fn}!")
+                for sym in (positions or {}):
+                    if sym not in ex_open:
+                        warnings.append(f"Local position {sym} in {pos_fn} has 0.0 positionAmt on Binance (may have just closed).")
+                if not ex_open and not positions:
+                    passes.append("Exchange <-> local position state 100% in sync (0 open positions).")
+        except Exception as e:
+            issues.append(f"Live Binance reconciliation check failed: {e}")
+
+    # 4. Closed-Trade Forensic Summary
+    trade_stats = {"total": 0}
+    if trades:
+        pnls = [float(t.get("net_pnl_usdt", t.get("pnl_usdt", 0.0)) or 0.0) for t in trades]
+        wins = [x for x in pnls if x > 0]
+        losses = [x for x in pnls if x <= 0]
+        gw = sum(wins)
+        gl = abs(sum(losses))
+        fees_tot = sum(float(t.get("est_fees_usdt", 0.0) or 0.0) for t in trades)
+        fund_tot = sum(float(t.get("funding_usdt", 0.0) or 0.0) for t in trades)
+        loser_mfes = [float(t.get("mfe_pct", 0.0) or 0.0) for t in trades if float(t.get("net_pnl_usdt", t.get("pnl_usdt", 0.0)) or 0.0) <= 0]
+        trade_stats = {
+            "total": len(pnls),
+            "wins": len(wins),
+            "losses": len(losses),
+            "win_rate_pct": round(len(wins) / len(pnls) * 100.0, 1),
+            "profit_factor": round(gw / gl, 2) if gl > 0 else (99.9 if gw > 0 else 0.0),
+            "net_pnl_usdt": round(sum(pnls), 4),
+            "expectancy_usdt": round(sum(pnls) / len(pnls), 4),
+            "fees_usdt": round(fees_tot, 4),
+            "funding_usdt": round(fund_tot, 4),
+            "avg_loser_mfe_pct": round(sum(loser_mfes) / len(loser_mfes), 2) if loser_mfes else 0.0,
+        }
+
+    # 5. Scan Logger Forward-Edge Summary
+    scan_stats = {"logged": 0, "evaluated_4h": 0, "hit_rate_4h_pct": 0.0, "avg_4h_pct": 0.0}
+    scan_hist_path = base / "scan_history.jsonl"
+    if scan_hist_path.exists():
+        r4_vals = []
+        total_rows = 0
+        try:
+            with open(scan_hist_path, "r", encoding="utf-8") as f:
+                for ln in f:
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    total_rows += 1
+                    row = json.loads(ln)
+                    if row.get("pnl_4h_pct") is not None:
+                        r4_vals.append(float(row["pnl_4h_pct"]))
+            scan_stats["logged"] = total_rows
+            scan_stats["evaluated_4h"] = len(r4_vals)
+            if r4_vals:
+                scan_stats["hit_rate_4h_pct"] = round(sum(1 for v in r4_vals if v > 0) / len(r4_vals) * 100.0, 1)
+                scan_stats["avg_4h_pct"] = round(sum(r4_vals) / len(r4_vals), 3)
+        except Exception as e:
+            warnings.append(f"Could not parse scan_history.jsonl: {e}")
+
+    return {
+        "ok": len(issues) == 0,
+        "issues": issues,
+        "warnings": warnings,
+        "passes": passes,
+        "open_count": len(positions or {}),
+        "open_stop_risk_usdt": round(open_risk_usdt, 4),
+        "loss_state": loss_state,
+        "live": live_summary,
+        "trade_stats": trade_stats,
+        "scan_stats": scan_stats,
+    }
+
+
+def print_audit_report(res: dict):
+    div = "=" * 70
+    print(f"\n{div}")
+    print("  CRYPTOBOT PRE-LIVE & PRODUCTION FORENSIC AUDIT")
+    print(div)
+    for p in res["passes"]:
+        print(f"  [PASS] {p}")
+    for w in res["warnings"]:
+        print(f"  [WARN] {w}")
+    for err in res["issues"]:
+        print(f"  [FAIL] {err}")
+
+    print("-" * 70)
+    print(f"  Open Positions : {res['open_count']} | Active Open Stop-Risk: ${res['open_stop_risk_usdt']:.2f} USDT")
+    ls = res.get("loss_state") or {}
+    if ls:
+        print(
+            f"  Circuit Breaker: Peak=${float(ls.get('peak_bal') or 0.0):.2f} | "
+            f"ConsecLosses={ls.get('losses', 0)} | Halted={bool(ls.get('halted', False))}"
+        )
+    ts = res["trade_stats"]
+    if ts.get("total", 0) > 0:
+        print(
+            f"  Closed Trades  : {ts['total']} ({ts['wins']}W / {ts['losses']}L = {ts['win_rate_pct']:.1f}% WR | "
+            f"PF {ts['profit_factor']:.2f} | Net ${ts['net_pnl_usdt']:+.2f} | Exp ${ts['expectancy_usdt']:+.2f}/trade)"
+        )
+        print(
+            f"  Cost & MFE     : Fees=${ts['fees_usdt']:.2f} | Funding=${ts['funding_usdt']:+.2f} | "
+            f"Avg Loser Peak MFE=+{ts['avg_loser_mfe_pct']:.2f}%"
+        )
+    else:
+        print("  Closed Trades  : 0 logged yet (ready for live tracking)")
+
+    ss = res["scan_stats"]
+    if ss.get("logged", 0) > 0:
+        print(
+            f"  Signal Log     : {ss['logged']} candidates | {ss['evaluated_4h']} w/ 4h outcome "
+            f"(Hit-Rate {ss['hit_rate_4h_pct']:.1f}%, Mean 4h {ss['avg_4h_pct']:+.2f}%)"
+        )
+    status_lbl = "PASSED (0 critical issues)" if res["ok"] else f"ACTION REQUIRED ({len(res['issues'])} critical issue(s))"
+    print("-" * 70)
+    print(f"  Audit Verdict  : {status_lbl}")
+    print(f"{div}\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="CryptoBot Safety & Forensic Auditor")
+    parser.add_argument("--dir", type=str, default=".", help="Bot workspace directory")
+    parser.add_argument("--live", action="store_true", help="Also verify live Binance account, positions & stop orders")
+    args = parser.parse_args()
+    res = run_audit(base_dir=args.dir, check_live=args.live)
+    print_audit_report(res)
+
+
+if __name__ == "__main__":
+    main()

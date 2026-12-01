@@ -10,12 +10,19 @@ predictive edge and statistical validity without risking capital.
 import json
 import logging
 import os
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    import config as _cfg
+    _DEFAULT_SCAN_LOG = getattr(_cfg, 'SCAN_LOG_FILE', 'scan_history.jsonl')
+except Exception:
+    _DEFAULT_SCAN_LOG = "scan_history.jsonl"
+
 log = logging.getLogger(__name__)
-SCAN_LOG_FILE = Path("scan_history.jsonl")
+SCAN_LOG_FILE = Path(_DEFAULT_SCAN_LOG)
 MAX_SCAN_LOG_LINES = 1000
 
 def log_scan_candidates(candidates: list, exchange=None):
@@ -34,6 +41,9 @@ def log_scan_candidates(candidates: list, exchange=None):
             'ts': now,
             'symbol': c.symbol,
             'side': str(getattr(c, 'side', 'LONG') or 'LONG').upper(),
+            'candidate_type': str(getattr(c, 'candidate_type', 'standard') or 'standard'),
+            'timeframe': str(getattr(c, 'timeframe', '15m') or '15m'),
+            'is_aplus': bool(getattr(c, 'is_aplus', False)),
             'score': c.score,
             'raw_score': getattr(c, 'raw_score', c.score),
             'ema_score': getattr(c, 'ema_score', 0),
@@ -49,6 +59,8 @@ def log_scan_candidates(candidates: list, exchange=None):
             'pnl_1h_pct': None,
             'price_4h': None,
             'pnl_4h_pct': None,
+            'price_24h': None,
+            'pnl_24h_pct': None,
         }
         records.append(record)
 
@@ -133,6 +145,15 @@ def update_forward_returns(exchange, price_map: dict = None):
                             r['pnl_4h_pct'] = round(raw_4h, 3)
                             updated = True
 
+                    # Update 24h return if age >= 86400s (tracks 4h CTA Trend follow-through)
+                    if r.get('price_24h') is None and age >= 86400 and base_price > 0:
+                        curr_p = _resolve_price(sym)
+                        if curr_p and curr_p > 0:
+                            r['price_24h'] = curr_p
+                            raw_24h = ((base_price - curr_p) if is_short else (curr_p - base_price)) / base_price * 100.0
+                            r['pnl_24h_pct'] = round(raw_24h, 3)
+                            updated = True
+
                     new_lines.append(json.dumps(r) + "\n")
                 except Exception as line_err:
                     log.debug(f"[SCAN LOGGER] Row update skipped: {line_err}")
@@ -143,9 +164,16 @@ def update_forward_returns(exchange, price_map: dict = None):
             new_lines = new_lines[-MAX_SCAN_LOG_LINES:]
 
         if updated or trimmed:
-            tmp_file = SCAN_LOG_FILE.with_suffix(".jsonl.tmp")
-            with open(tmp_file, 'w', encoding='utf-8') as f:
-                f.writelines(new_lines)
-            os.replace(tmp_file, SCAN_LOG_FILE)
+            tmp_file = Path(f"{SCAN_LOG_FILE}.{os.getpid()}.{threading.get_ident()}.tmp")
+            try:
+                with open(tmp_file, 'w', encoding='utf-8') as f:
+                    f.writelines(new_lines)
+                os.replace(tmp_file, SCAN_LOG_FILE)
+            finally:
+                if tmp_file.exists():
+                    try:
+                        os.remove(tmp_file)
+                    except OSError:
+                        pass
     except Exception as e:
         log.warning(f"[SCAN LOGGER] Failed updating forward returns: {e}")

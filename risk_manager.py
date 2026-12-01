@@ -191,6 +191,7 @@ class RiskManager:
         self._positions: Dict[str, Position] = {}
         self._daily_start_bal = None
         self._peak_balance = None
+        self._last_checked_balance: Optional[float] = None
         self._today = datetime.now(timezone.utc).date()
         self._halted = False
         self._last_halt_reason = ""
@@ -563,9 +564,18 @@ class RiskManager:
             fee_adjusted_trigger = trig['trail_trigger_pct']
 
             if position.kind == "cta_trend":
-                cta_be_trig = float(getattr(self.cfg, 'CTA_BREAK_EVEN_TRIGGER_PCT', 3.2) or 0.0)
+                pos_atr = float((position.details or {}).get('atr', 0.0) or 0.0)
+                cta_be_max = float(getattr(self.cfg, 'CTA_BREAK_EVEN_TRIGGER_PCT', 3.2) or 0.0)
+                cta_be_mult = float(getattr(self.cfg, 'CTA_ADAPTIVE_BE_ATR_MULT', 1.8) or 0.0)
+                if cta_be_max > 0 and pos_atr > 0 and position.entry_price > 0 and cta_be_mult > 0:
+                    cta_be_min = float(getattr(self.cfg, 'CTA_MIN_BREAK_EVEN_PCT', 2.0) or 2.0)
+                    atr_pct_pos = (pos_atr / position.entry_price) * 100.0
+                    cta_be_trig = min(cta_be_max, max(cta_be_min, cta_be_mult * atr_pct_pos))
+                else:
+                    cta_be_trig = cta_be_max
+                peak_or_curr = max(position.pnl_pct(current_price), position.mfe_pct())
                 if cta_be_trig > 0 and getattr(self.cfg, 'ENABLE_BREAK_EVEN_STOP', True) and position.min_be_price == 0.0:
-                    if position.pnl_pct(current_price) >= cta_be_trig:
+                    if peak_or_curr >= cta_be_trig:
                         slip_buf_pct = max(float(getattr(self.cfg, 'BREAK_EVEN_SLIPPAGE_BUFFER_PCT', 0.10)), 0.15)
                         if position.is_short:
                             max_be = position.entry_price * (1 - ((fees_pct + slip_buf_pct) / 100.0))
@@ -573,17 +583,16 @@ class RiskManager:
                                 position.min_be_price = max_be
                                 position.stop_loss = max_be
                                 state_dirty = True
-                                log.info(f"[CTA BREAK-EVEN] {position.symbol} (SHORT) locked profit floor at {max_be:.6f}")
+                                log.info(f"[CTA BREAK-EVEN] {position.symbol} (SHORT) locked profit floor at {max_be:.6f} (trig={cta_be_trig:.2f}%)")
                         else:
                             min_be = position.entry_price * (1 + ((fees_pct + slip_buf_pct) / 100.0))
                             if min_be > position.stop_loss:
                                 position.min_be_price = min_be
                                 position.stop_loss = min_be
                                 state_dirty = True
-                                log.info(f"[CTA BREAK-EVEN] {position.symbol} (LONG) locked profit floor at {min_be:.6f}")
+                                log.info(f"[CTA BREAK-EVEN] {position.symbol} (LONG) locked profit floor at {min_be:.6f} (trig={cta_be_trig:.2f}%)")
                 chand_mult = float(getattr(self.cfg, 'CTA_CHANDELIER_ATR_MULT', 3.5) or 3.5)
-                pos_atr = float((position.details or {}).get('atr', 0.0) or 0.0)
-                if pos_atr > 0 and position.pnl_pct(current_price) >= 2.0:
+                if pos_atr > 0 and peak_or_curr >= 2.0:
                     if position.is_short:
                         cand_sl = position.lowest_price + chand_mult * pos_atr
                         if cand_sl < position.stop_loss * 0.9965:
@@ -830,6 +839,7 @@ class RiskManager:
             self._last_halt_reason = ""
             self._daily_start_bal = float(new_baseline) if (new_baseline and new_baseline > 0) else None
             self._peak_balance = float(new_baseline) if (new_baseline and new_baseline > 0) else None
+            self._last_checked_balance = self._daily_start_bal
             self._today = datetime.now(timezone.utc).date()
             return self._save_loss_state()
 
@@ -854,17 +864,33 @@ class RiskManager:
             if self._daily_start_bal is None or self._daily_start_bal <= 0:
                 self._daily_start_bal = current_balance
                 state_dirty = True
-            elif len(self._positions) == 0 and current_balance > self._daily_start_bal * 1.25:
-                # Adapt intraday baseline upward on external capital deposits (>25% jump while flat)
-                deposit_delta = current_balance - self._daily_start_bal
-                self._daily_start_bal = current_balance
-                if self._peak_balance and self._peak_balance > 0:
-                    self._peak_balance = max(current_balance, self._peak_balance + deposit_delta)
-                state_dirty = True
-                log.info(
-                    f"[CIRCUIT BREAKER] Detected capital deposit (+${deposit_delta:.2f}); "
-                    f"updated daily baseline to ${self._daily_start_bal:.2f}"
+            elif len(self._positions) == 0:
+                # Adapt intraday baseline upward ONLY on genuine external capital deposits (>25% step-jump
+                # beyond prior checked equity AND beyond daily_start_bal + today's realized profits).
+                # Never double-count intraday trading gains onto _peak_balance!
+                today_prefix = str(today)
+                today_realized = sum(
+                    float(t.get('net_pnl_usdt', t.get('pnl_usdt', 0.0)) or 0.0)
+                    for t in self._trade_log
+                    if str(t.get('timestamp', ''))[:10] == today_prefix
                 )
+                ref_bal = max(
+                    self._daily_start_bal,
+                    self._last_checked_balance or 0.0,
+                    self._daily_start_bal + max(0.0, today_realized),
+                )
+                if current_balance > ref_bal * 1.25:
+                    deposit_delta = current_balance - ref_bal
+                    self._daily_start_bal += deposit_delta
+                    if self._peak_balance and self._peak_balance > 0:
+                        self._peak_balance = max(current_balance, self._peak_balance + deposit_delta)
+                    state_dirty = True
+                    log.info(
+                        f"[CIRCUIT BREAKER] Detected capital deposit (+${deposit_delta:.2f}); "
+                        f"updated daily baseline to ${self._daily_start_bal:.2f}"
+                    )
+
+            self._last_checked_balance = current_balance
 
             if self._peak_balance is None or self._peak_balance <= 0 or current_balance > self._peak_balance:
                 self._peak_balance = current_balance
@@ -1057,6 +1083,13 @@ class RiskManager:
         pnl_usdt = pos.pnl_usdt(exit_price)
         hold_duration = int(time.time() - pos.open_time)
 
+        # Ensure fast exchange OCO fills between 30s polls still record exit excursion in MFE/MAE
+        if exit_price > 0:
+            if exit_price > pos.highest_price:
+                pos.highest_price = exit_price
+            if pos.lowest_price <= 0 or exit_price < pos.lowest_price:
+                pos.lowest_price = exit_price
+
         # F-22: Use Position methods instead of inline calc
         mfe = round(pos.mfe_pct(), 2)
         mae = round(pos.mae_pct(), 2)
@@ -1068,13 +1101,17 @@ class RiskManager:
         entry_val = pos.entry_price * pos.quantity
         exit_val = exit_price * pos.quantity
         est_fee_usdt = round((entry_val + exit_val) * (fees_pct / 200.0), 4)
-        fund_pct_adj = (funding_usdt / entry_val * 100.0) if entry_val > 0 else 0.0
+        prev_part_qty = float(dt.get('partial_sold_qty', 0.0) or 0.0)
+        tot_orig_val = pos.entry_price * (pos.quantity + prev_part_qty)
+        fund_pct_adj = (funding_usdt / tot_orig_val * 100.0) if tot_orig_val > 0 else 0.0
         net_pnl_pct = pnl_pct - fees_pct + fund_pct_adj
         net_pnl_usdt = pnl_usdt - est_fee_usdt + funding_usdt
 
         raw_score = dt.get('raw_score', pos.entry_score)
         pump_penalty = dt.get('pump_penalty', 0.0)
 
+        pos_lev = max(1, int(dt.get('leverage', 1) or 1))
+        pos_atr = float(dt.get('atr', 0.0) or 0.0)
         entry = {
             # F-32: Use timezone-aware UTC datetime
             'timestamp': datetime.now(timezone.utc).isoformat(),
@@ -1082,16 +1119,23 @@ class RiskManager:
             'symbol': pos.symbol,
             'side': pos.side,
             'kind': pos.kind,
+            'timeframe': dt.get('timeframe', getattr(self.cfg, 'SCANNER_INTERVAL', '15m')),
+            'leverage': pos_lev,
+            'is_aplus': bool(dt.get('is_aplus', False)),
+            'be_armed': bool(pos.min_be_price > 0),
             'entry_price': pos.entry_price,
             'exit_price': exit_price,
             'quantity': pos.quantity,
+            'margin_usdt': round(entry_val / pos_lev, 4) if entry_val > 0 else 0.0,
             'pnl_pct': round(pnl_pct, 4),          # GROSS (price move only)
             'pnl_usdt': round(pnl_usdt, 4),        # GROSS
-            'net_pnl_pct': round(net_pnl_pct, 4),  # after estimated round-trip fees + funding
+            'net_pnl_pct': round(net_pnl_pct, 4),  # after estimated round-trip fees + funding (1x price basis)
+            'roe_pct': round(net_pnl_pct * pos_lev, 4),  # leveraged Return on Margin %
             'net_pnl_usdt': round(net_pnl_usdt, 4),
             'funding_usdt': funding_usdt,
             'mfe_pct': mfe,
             'mae_pct': mae,
+            'atr_pct': round((pos_atr / pos.entry_price) * 100.0, 3) if pos.entry_price > 0 else 0.0,
             'raw_score': raw_score,
             'pump_penalty': pump_penalty,
             'final_score': pos.entry_score,

@@ -3605,6 +3605,106 @@ class TestHardeningRegressionSuite(InTempDir):
         self.assertIn("SOLUSDT LONG", startup_cards[0])
         self.assertIn("ADAUSDT LONG", startup_cards[0])
 
+    def test_prelive_audit_fixes_volatility_adaptive_be_and_auditor(self):
+        import exchange as ex_mod
+        import audit as audit_mod
+        from risk_manager import RiskManager
+        from scanner import MarketScanner, ScanResult
+        from notifier import TelegramNotifier
+
+        bot, fc, conn, _, _, _, cfg = self._live_stack(
+            TRADING_MARKET="futures",
+            FUTURES_LEVERAGE=3,
+            MAX_OPEN_TRADES=2,
+            MAX_DAILY_LOSS=6.0,
+            MAX_TOTAL_DRAWDOWN_PCT=12.0,
+            CTA_MIN_ATR_PCT=1.15,
+            CTA_ADAPTIVE_BE_ATR_MULT=1.8,
+            CTA_MIN_BREAK_EVEN_PCT=2.0,
+            CTA_BREAK_EVEN_TRIGGER_PCT=3.2,
+        )
+
+        # 1. CRITICAL FIX: >25% winning day ($60 -> $76) must NEVER double-count _peak_balance and self-halt!
+        rm_w = RiskManager(cfg)
+        self.assertFalse(rm_w.check_circuit_breaker(60.0))
+        rm_w.open_position("SOLUSDT", 100.0, 2.0, kind="cta_trend", atr_value=2.0, details={"atr": 2.0, "leverage": 3})
+        self.assertFalse(rm_w.check_circuit_breaker(75.5))  # Open trade up +25.8%
+        rm_w.close_position("SOLUSDT", 108.0, "OCO_TAKE_PROFIT", fill_id="WIN_BIG")
+        self.assertFalse(rm_w.check_circuit_breaker(76.0))  # Flat after +26.7% win -> NO false halt!
+        self.assertAlmostEqual(rm_w.peak_balance, 76.0, places=2)
+        # Fast OCO fill clamped MFE > 0 even without prior evaluate() call!
+        self.assertGreater(rm_w._trade_log[-1]["mfe_pct"], 7.5)
+        self.assertEqual(rm_w._trade_log[-1]["leverage"], 3)
+        # Genuine +$100 external deposit while flat ($76 -> $176) adapts baseline cleanly by +$100
+        self.assertFalse(rm_w.check_circuit_breaker(176.0))
+        self.assertAlmostEqual(rm_w.peak_balance, 176.0, places=2)
+
+        # 2. CRITICAL FIX: _retry strips mutated 'signature'/'timestamp' from shared data={...} dict on retries
+        seen_sigs = []
+        calls = {"n": 0}
+        def _mutating_endpoint(method, path, signed=False, **kw):
+            d = kw.get("data")
+            seen_sigs.append("signature" in d)
+            d["signature"] = "stale_sig_attempt_1"
+            d["timestamp"] = 123456
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ConnectionError("transient timeout")
+            return {"ok": True}
+        res_r = conn._retry(_mutating_endpoint, "post", "algoOrder", True, data={"symbol": "SOLUSDT", "type": "STOP_MARKET"})
+        self.assertTrue(res_r["ok"])
+        self.assertEqual(seen_sigs, [False, False])  # Attempt 2 received clean data dict without stale signature!
+
+        # 3. HIGH FIX: Cancelled STOP_MARKET leg while TP stays NEW sets sl_missing=True -> triggers oco_needs_sync!
+        fc.futures_time = lambda: {"serverTime": int(time.time() * 1000)}
+        fc.futures_get_position_mode = lambda: {"dualSidePosition": False}
+        fc._request_futures_api = lambda m, p, s=False, **kw: (
+            {"algoId": 501, "orderType": "STOP_MARKET", "algoStatus": "CANCELED", "triggerPrice": "95.0"}
+            if int((kw.get("data") or {}).get("algoId", 0)) == 501
+            else {"algoId": 502, "orderType": "TAKE_PROFIT_MARKET", "algoStatus": "NEW", "triggerPrice": "110.0"}
+        )
+        with unittest.mock.patch.object(ex_mod, "Client", return_value=fc):
+            fconn_sl = ex_mod.create_connector(cfg)
+        oco_st = fconn_sl.get_oco_fill("SOLUSDT", "ALGO:501:502")
+        self.assertEqual(oco_st["status"], "OPEN")
+        self.assertTrue(oco_st.get("sl_missing"))
+        p_sl = rm_w.open_position("AVAXUSDT", 100.0, 0.5, kind="cta_trend", atr_value=2.0, details={"oco_order_list_id": "ALGO:501:502", "oco_needs_sync": False})
+        eng_sl = bot.ScannerEngine(fconn_sl, rm_w, TelegramNotifier(cfg))
+        eng_sl._check_position_oco_status("AVAXUSDT", p_sl)
+        self.assertTrue(p_sl.details.get("oco_needs_sync"))
+
+        # 4. HIGH FIX: Pre-regime filtering prevents Bearish LONGs from starving valid SHORTs in SCANNER_TOP_N
+        sc_reg = MarketScanner(fconn_sl, cfg)
+        long_cand = ScanResult("SUIUSDT", 92.0, 92.0, 0.0, "Dip LONG", 2.0, 18.0, 2.5, -8.0, 0.05, 2.0, 1.2, int(time.time()), side="LONG")
+        short_cand = ScanResult("XRPUSDT", 87.5, 87.5, 0.0, "CTA SHORT", 1.0, 32.0, 2.0, -6.0, 0.03, 1.8, 0.8, int(time.time()), side="SHORT", candidate_type="cta_trend", timeframe="4h")
+        self.assertFalse(sc_reg._is_regime_allowed(long_cand, "BEARISH", is_futures=True))
+        self.assertTrue(sc_reg._is_regime_allowed(short_cand, "BEARISH", is_futures=True))
+
+        # 5. ATR-Adaptive CTA Break-Even (1.2% 4h ATR -> 1.8 * 1.2% = 2.16% trigger, locks at +2.25%!) + Sleepy 4h ATR (<1.15%) skip + SHORT Telegram signs + Auditor
+        p_slow = rm_w.open_position("ETHUSDT", 100.0, 0.2, kind="cta_trend", atr_value=1.2, details={"atr": 1.2})
+        self.assertEqual(rm_w.evaluate(p_slow, 102.25), "HOLD")
+        self.assertGreater(p_slow.stop_loss, 100.20)  # Locked Break-Even at +2.25% instead of waiting for +3.2%!
+
+        idx_sleepy = pd.date_range("2026-09-01", periods=250, freq="4h", tz="UTC")
+        slp_c = np.concatenate([np.full(180, 100.0), np.linspace(100.1, 108.0, 68), [109.0, 109.1]])
+        df_sleepy = pd.DataFrame({
+            "open": slp_c - 0.1, "high": slp_c + 0.2, "low": slp_c - 0.2,
+            "close": slp_c, "volume": np.full(250, 500.0), "quote_vol": slp_c * 500.0,
+        }, index=idx_sleepy)
+        sc_slp = MarketScanner(types.SimpleNamespace(get_candles=lambda *a, **k: df_sleepy, get_listing_age_days=lambda *a, **k: 200, get_spread_pct=lambda s: 0.02), cfg)
+        self.assertIsNone(sc_slp._analyze_cta_trend_4h("BTCUSDT", is_futures=True, direction="both"))  # 4h ATR ~0.37% < 1.15% skipped!
+
+        tn_sh = TelegramNotifier(make_cfg(ENABLE_TELEGRAM=True, TELEGRAM_TOKEN="T", TELEGRAM_CHAT_ID="C"))
+        sh_msgs = []
+        tn_sh.send = lambda m, parse_mode=None: sh_msgs.append(m) or True
+        tn_sh.trade_opened("SOLUSDT", "SHORT 3x", 100.0, 0.5, 103.5, 97.6, timeframe="15m", max_hold_hours=0)
+        self.assertIn("+2.40%", sh_msgs[0])   # SHORT TP at 97.6 shows +2.40% profit!
+        self.assertIn("-3.50%", sh_msgs[0])   # SHORT SL at 103.5 shows -3.50% risk!
+        self.assertIn("Chandelier Trail", sh_msgs[0])
+
+        aud = audit_mod.run_audit(base_dir=self.tmp, check_live=False)
+        self.assertIn("trade_stats", aud)
+
 
 if __name__ == "__main__":
     unittest.main()

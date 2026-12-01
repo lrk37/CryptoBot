@@ -426,7 +426,15 @@ class StrategyBacktester:
                 pass
             elif is_cta:
                 chand_mult = float(getattr(cfg, 'CTA_CHANDELIER_ATR_MULT', 3.5) or 3.5)
-                cta_be_trig = float(getattr(cfg, 'CTA_BREAK_EVEN_TRIGGER_PCT', 3.2) or 0.0) / 100.0
+                cta_be_max = float(getattr(cfg, 'CTA_BREAK_EVEN_TRIGGER_PCT', 3.2) or 0.0)
+                cta_be_mult = float(getattr(cfg, 'CTA_ADAPTIVE_BE_ATR_MULT', 1.8) or 0.0)
+                pos_atr_bt = float(position.get('atr', 0.0) or 0.0)
+                if cta_be_max > 0 and pos_atr_bt > 0 and position['entry_price'] > 0 and cta_be_mult > 0:
+                    cta_be_min = float(getattr(cfg, 'CTA_MIN_BREAK_EVEN_PCT', 2.0) or 2.0)
+                    atr_pct_bt = (pos_atr_bt / position['entry_price']) * 100.0
+                    cta_be_trig = min(cta_be_max, max(cta_be_min, cta_be_mult * atr_pct_bt)) / 100.0
+                else:
+                    cta_be_trig = cta_be_max / 100.0
                 stag_h = float(getattr(cfg, 'CTA_STAGNATION_HOURS', 20.0) or 0.0)
                 stag_mfe = float(getattr(cfg, 'CTA_STAGNATION_MAX_MFE_PCT', 1.8) or 1.8) / 100.0
                 stag_loss = float(getattr(cfg, 'CTA_STAGNATION_LOSS_PCT', 1.5) or 1.5) / 100.0
@@ -792,9 +800,10 @@ class StrategyBacktester:
                         atr4_v = float(r4['atr4'])
                         c4_v = float(r4['close'])
                         min_fc = float(getattr(cfg, 'CTA_MIN_FORECAST', 0.85) or 0.85)
+                        min_cta_atr = float(getattr(cfg, 'CTA_MIN_ATR_PCT', 1.15) or 0.4)
                         majors = set(getattr(cfg, 'CTA_SPOT_MAJORS', ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'LINKUSDT', 'SUIUSDT', 'AVAXUSDT', 'ADAUSDT']))
                         spot_ok = self.is_futures or (not getattr(cfg, 'CTA_SPOT_MAJORS_ONLY', True)) or (symbol in majors)
-                        if not np.isnan(fc4) and not np.isnan(atr4_v) and atr4_v > 0 and not np.isnan(r4['hi_chan']):
+                        if not np.isnan(fc4) and not np.isnan(atr4_v) and atr4_v > 0 and c4_v > 0 and (atr4_v / c4_v * 100.0) >= min_cta_atr and not np.isnan(r4['hi_chan']):
                             if spot_ok and (not self.is_futures or self.direction in ('long_only', 'both')):
                                 if (btc_bull_aligned is None or is_btc_bull) and fc4 >= min_fc and c4_v > float(r4['hi_chan']) and c4_v > float(r4['ema200']):
                                     best_candidates.append((86.0 + min(abs(fc4), 6.0), 'LONG', 'cta_trend', atr4_v, '4h'))

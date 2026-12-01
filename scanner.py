@@ -102,7 +102,7 @@ class MarketScanner:
             log.warning(f"[BTC REGIME] Check failed: {e} - failing closed (BEARISH)")
             return "BEARISH"
 
-    def scan_market(self, active_symbols: List[str] = None) -> List[ScanResult]:
+    def scan_market(self, active_symbols: List[str] = None, btc_regime: str = None) -> List[ScanResult]:
         """Scan all tradeable USDT pairs and return top candidates ordered by score."""
         active_symbols = set(active_symbols or [])
         start_time = time.time()
@@ -154,16 +154,24 @@ class MarketScanner:
         self._last_tickers_24h = tickers_24h
         results = []
         min_score_cfg = getattr(self.cfg, 'MIN_SCORE_TO_TRADE', 60)
+        def _call_analyze(sym_name: str):
+            if btc_regime is not None:
+                try:
+                    return self._analyze_symbol(sym_name, btc_regime=btc_regime)
+                except TypeError:
+                    pass
+            return self._analyze_symbol(sym_name)
+
         max_workers = int(getattr(self.cfg, 'SCANNER_MAX_WORKERS', 6) or 1)
         if max_workers > 1 and len(passed_prefilter) > 1:
             with ThreadPoolExecutor(max_workers=min(max_workers, len(passed_prefilter))) as pool:
-                analyzed = list(pool.map(self._analyze_symbol, passed_prefilter))
+                analyzed = list(pool.map(_call_analyze, passed_prefilter))
             for res in analyzed:
                 if res and res.score >= min_score_cfg:
                     results.append(res)
         else:
             for sym in passed_prefilter:
-                res = self._analyze_symbol(sym)
+                res = _call_analyze(sym)
                 if res and res.score >= min_score_cfg:
                     results.append(res)
 
@@ -240,7 +248,8 @@ class MarketScanner:
             ], axis=1).max(axis=1)
             atr_series = tr.ewm(alpha=1 / 14, adjust=False).mean()
             atr_val = float(atr_series.iloc[-1])
-            if np.isnan(atr_val) or atr_val <= 0 or (atr_val / last_close * 100.0) < 0.4:
+            min_cta_atr_pct = float(getattr(self.cfg, 'CTA_MIN_ATR_PCT', 1.15) or 0.4)
+            if np.isnan(atr_val) or atr_val <= 0 or (atr_val / last_close * 100.0) < min_cta_atr_pct:
                 return None
 
             # 3-speed ATR-normalized EWMA forecast (12/48, 24/96, 48/192 on 4h bars)
@@ -346,7 +355,29 @@ class MarketScanner:
             log.debug(f"[SCANNER CTA 4H] {symbol} skipped: {e}")
             return None
 
-    def _analyze_symbol(self, symbol: str) -> Optional[ScanResult]:
+    def _is_regime_allowed(self, cand: ScanResult, btc_regime: Optional[str], is_futures: bool) -> bool:
+        if not btc_regime or cand is None:
+            return True
+        c_side = str(getattr(cand, 'side', 'LONG') or 'LONG').upper()
+        c_type = str(getattr(cand, 'candidate_type', 'standard') or 'standard')
+        high_thresh = float(getattr(self.cfg, 'HIGH_SCORE_THRESHOLD', 85))
+        if c_type == 'cta_trend':
+            if c_side == 'LONG' and btc_regime != 'BULLISH':
+                return False
+            if c_side == 'SHORT' and btc_regime != 'BEARISH':
+                return False
+            return True
+        if c_side == 'SHORT' and btc_regime == 'BULLISH' and getattr(self.cfg, 'FUTURES_BLOCK_SHORTS_IN_BULL_BTC', True):
+            return False
+        if is_futures and c_side == 'LONG' and btc_regime == 'BEARISH' and getattr(self.cfg, 'FUTURES_BLOCK_LONGS_IN_BEAR_BTC', True):
+            return False
+        if btc_regime == 'BEARISH' and not (
+            getattr(self.cfg, 'STRATEGY_MODE', 'capitulation') == 'capitulation' and cand.score >= high_thresh
+        ):
+            return False
+        return True
+
+    def _analyze_symbol(self, symbol: str, btc_regime: str = None) -> Optional[ScanResult]:
         default_tf = getattr(self.cfg, 'SCANNER_INTERVAL', '15m')
         dual_tf = getattr(self.cfg, 'ENABLE_DUAL_TIMEFRAME', True)
         one_hour_only = set(getattr(self.cfg, 'ONE_HOUR_ONLY_SYMBOLS', []))
@@ -406,6 +437,8 @@ class MarketScanner:
             cta_res = self._analyze_cta_trend_4h(symbol, is_futures=is_futures, direction=direction)
             if cta_res is not None:
                 candidates_out.append(cta_res)
+        if btc_regime:
+            candidates_out = [c for c in candidates_out if self._is_regime_allowed(c, btc_regime, is_futures)]
         if not candidates_out:
             return None
         candidates_out.sort(key=lambda x: (round(float(x.score), 4), float(getattr(x, 'breakout_atr_ratio', 0.0) or 0.0)), reverse=True)

@@ -16,15 +16,44 @@ import threading
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP, InvalidOperation
 import pandas as pd
 import requests as req_lib
+from urllib.parse import urlencode
 from binance.client import Client
 from binance.exceptions import BinanceAPIException, BinanceOrderException
 from typing import Optional, Set, Dict
 
 log = logging.getLogger(__name__)
 
-NON_RETRYABLE_CODES = {-1002, -2015, -2014, -2008, -2010, -2019, -2021, -1013, -2022, -4120, -4164, -5022}
+NON_RETRYABLE_CODES = {-1002, -2015, -2014, -2008, -2010, -2019, -2021, -1013, -2022, -4046, -4120, -4164, -5022}
 TERMINAL_ORDER_STATUSES = ('FILLED', 'CANCELED', 'EXPIRED', 'REJECTED', 'EXPIRED_IN_MATCH')
 NON_TERMINAL_ORDER_STATUSES = ('NEW', 'PENDING_NEW', 'PARTIALLY_FILLED')
+
+
+def _make_client_threadsafe(cli):
+    """Eliminate python-binance `self.response` race across concurrent ThreadPoolExecutor workers."""
+    if not (isinstance(Client, type) and isinstance(cli, Client)):
+        return
+    if not hasattr(cli, '_handle_response') or not hasattr(cli, 'session'):
+        return
+
+    def _threadsafe_request(method, uri: str, signed: bool, force_params: bool = False, **kwargs):
+        headers = {}
+        if method.upper() in ('POST', 'PUT', 'DELETE'):
+            headers['Content-Type'] = 'application/x-www-form-urlencoded'
+        if 'data' in kwargs and isinstance(kwargs['data'], dict) and 'headers' in kwargs['data']:
+            headers.update(kwargs['data']['headers'])
+            del kwargs['data']['headers']
+        kwargs = cli._get_request_kwargs(method, signed, force_params, **kwargs)
+        data = kwargs.pop('data', None)
+        if signed and getattr(cli, 'PRIVATE_KEY', None) and data:
+            dict_data = Client.convert_to_dict(data)
+            signature = dict_data.pop('signature', None)
+            url_encoded_data = urlencode(dict_data)
+            data = f"{url_encoded_data}&signature={signature}"
+        resp = getattr(cli.session, method)(uri, headers=headers, data=data, **kwargs)
+        cli.response = resp
+        return cli._handle_response(resp)
+
+    cli._request = _threadsafe_request
 
 class BinanceConnector:
     is_futures = False
@@ -55,10 +84,12 @@ class BinanceConnector:
 
         adapter = req_lib.adapters.HTTPAdapter(pool_connections=20, pool_maxsize=20)
         self.client.session.mount('https://', adapter)
+        _make_client_threadsafe(self.client)
         if getattr(cfg, 'USE_TESTNET', False):
             try:
                 self.market_client = Client('', '', testnet=False)
                 self.market_client.session.mount('https://', adapter)
+                _make_client_threadsafe(self.market_client)
             except Exception:
                 self.market_client = self.client
         else:
@@ -103,7 +134,13 @@ class BinanceConnector:
         delay = getattr(self.cfg, 'RETRY_DELAY', 2)
         for i in range(retries):
             try:
-                return fn(*args, **kwargs)
+                call_kw = dict(kwargs)
+                if 'data' in call_kw and isinstance(call_kw['data'], dict):
+                    call_kw['data'] = {
+                        k: v for k, v in call_kw['data'].items()
+                        if k not in ('signature', 'timestamp', 'recvWindow')
+                    }
+                return fn(*args, **call_kw)
             except BinanceAPIException as e:
                 status_code = getattr(e, 'status_code', None)
                 code = getattr(e, 'code', None)
@@ -1269,6 +1306,7 @@ class BinanceConnector:
                         primary_oid = o.get('orderId')
 
             if tot_qty > 0 and tot_quote > 0:
+                self.invalidate_balance_cache()
                 return {
                     'status': 'FILLED',
                     'price': tot_quote / tot_qty,
@@ -1422,10 +1460,12 @@ class BinanceFuturesConnector(BinanceConnector):
 
         adapter = req_lib.adapters.HTTPAdapter(pool_connections=20, pool_maxsize=20)
         self.client.session.mount('https://', adapter)
+        _make_client_threadsafe(self.client)
         if getattr(cfg, 'USE_TESTNET', False):
             try:
                 self.market_client = Client('', '', testnet=False)
                 self.market_client.session.mount('https://', adapter)
+                _make_client_threadsafe(self.market_client)
             except Exception:
                 self.market_client = self.client
         else:
@@ -1521,7 +1561,7 @@ class BinanceFuturesConnector(BinanceConnector):
 
         if hasattr(self.client, 'futures_change_margin_type'):
             try:
-                self.client.futures_change_margin_type(symbol=symbol, marginType=mtype)
+                self._retry(self.client.futures_change_margin_type, symbol=symbol, marginType=mtype)
                 log.info(f"[FUTURES] {symbol} margin type set to {mtype}")
             except BinanceAPIException as e:
                 # -4046 = "No need to change margin type." (already set!)
@@ -2440,7 +2480,8 @@ class BinanceFuturesConnector(BinanceConnector):
         for cand in triggered:
             actual_oid = cand.get('actualOrderId')
             exec_qty = 0.0
-            avg_px = float(cand.get('actualPrice') or cand.get('triggerPrice') or 0.0)
+            raw_act_px = float(cand.get('actualPrice') or 0.0)
+            avg_px = raw_act_px if raw_act_px > 0 else float(cand.get('triggerPrice') or 0.0)
             ts = int(cand.get('updateTime') or cand.get('origTime') or 0)
 
             if actual_oid and str(actual_oid).strip() and hasattr(self.client, 'futures_get_order'):
@@ -2476,6 +2517,7 @@ class BinanceFuturesConnector(BinanceConnector):
                 })
 
         if verified_fills:
+            self.invalidate_balance_cache()
             if any(str(o.get('algoStatus', '')).upper() == 'NEW' for o in legs):
                 self._cancel_algo_open_orders(symbol)
             best_fill = max(verified_fills, key=lambda x: x['_sort_ts'])
@@ -2485,8 +2527,21 @@ class BinanceFuturesConnector(BinanceConnector):
         if child_lookup_failed or had_lookup_error:
             return {'status': 'UNKNOWN', 'order_list_id': order_list_id}
 
+        sl_missing = False
+        try:
+            sl_aid = int(id_parts[0])
+            sl_leg = next((o for o in legs if int(o.get('algoId', -1) or -1) == sl_aid), None)
+            sl_st = str((sl_leg or {}).get('algoStatus', '')).upper() if sl_leg else 'MISSING'
+            if sl_st not in ('NEW', 'TRIGGERING'):
+                sl_missing = True
+        except (ValueError, IndexError):
+            sl_missing = False
+
         if any(str(o.get('algoStatus', '')).upper() == 'NEW' for o in legs):
-            return {'status': 'OPEN', 'order_list_id': order_list_id, 'qty': 0.0}
+            out = {'status': 'OPEN', 'order_list_id': order_list_id, 'qty': 0.0}
+            if sl_missing:
+                out['sl_missing'] = True
+            return out
 
         return {'status': 'CANCELED', 'order_list_id': order_list_id, 'qty': 0.0}
 
@@ -2533,6 +2588,7 @@ class BinanceFuturesConnector(BinanceConnector):
             if str(o.get('status', '')).upper() == 'FILLED' and float(o.get('executedQty', 0) or 0) > 0
         ]
         if filled_legs:
+            self.invalidate_balance_cache()
             # Cancel any remaining open sibling conditional leg immediately
             if any(str(o.get('status', '')).upper() in NON_TERMINAL_ORDER_STATUSES for o in legs):
                 self.cancel_open_orders(symbol)
@@ -2550,8 +2606,20 @@ class BinanceFuturesConnector(BinanceConnector):
                 'time': ts / 1000.0 if ts > 0 else None,
             }
 
+        sl_missing_leg = False
+        try:
+            sl_oid = int(parts[0])
+            sl_ord = next((o for o in legs if int(o.get('orderId', -1) or -1) == sl_oid), None)
+            if not sl_ord or str(sl_ord.get('status', '')).upper() not in NON_TERMINAL_ORDER_STATUSES:
+                sl_missing_leg = True
+        except (ValueError, IndexError):
+            sl_missing_leg = False
+
         if any(str(o.get('status', '')).upper() in NON_TERMINAL_ORDER_STATUSES for o in legs):
-            return {'status': 'OPEN', 'order_list_id': order_list_id, 'qty': 0.0}
+            out = {'status': 'OPEN', 'order_list_id': order_list_id, 'qty': 0.0}
+            if sl_missing_leg:
+                out['sl_missing'] = True
+            return out
 
         return {'status': 'CANCELED', 'order_list_id': order_list_id, 'qty': 0.0}
 
