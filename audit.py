@@ -139,7 +139,7 @@ def run_audit(base_dir: str = ".", check_live: bool = False) -> dict:
             passes.append(f"Live Binance connection OK | Equity=${eq_u:.2f} USDT (Free=${free_u:.2f} USDT)")
 
             if is_fut and hasattr(conn, "client"):
-                raw_acc = conn._call(conn.client.futures_account) or {}
+                raw_acc = conn._retry(conn.client.futures_account) or {}
                 ex_open = {}
                 for rp in (raw_acc.get("positions") or []):
                     amt = float(rp.get("positionAmt", 0.0) or 0.0)
@@ -182,7 +182,9 @@ def run_audit(base_dir: str = ".", check_live: bool = False) -> dict:
 
     # 5. Scan Logger Forward-Edge Summary
     scan_stats = {"logged": 0, "evaluated_4h": 0, "hit_rate_4h_pct": 0.0, "avg_4h_pct": 0.0}
-    scan_hist_path = base / "scan_history.jsonl"
+    scan_hist_path = base / getattr(cfg, "SCAN_LOG_FILE", "scan_history.jsonl")
+    if not scan_hist_path.exists():
+        scan_hist_path = base / "scan_history.jsonl"
     if scan_hist_path.exists():
         r4_vals = []
         total_rows = 0

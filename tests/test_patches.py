@@ -3704,6 +3704,16 @@ class TestHardeningRegressionSuite(InTempDir):
 
         aud = audit_mod.run_audit(base_dir=self.tmp, check_live=False)
         self.assertIn("trade_stats", aud)
+        fc.futures_account = lambda: {
+            "canTrade": True, "totalWalletBalance": "66.17", "totalMarginBalance": "66.17", "availableBalance": "66.23",
+            "assets": [{"asset": "USDT", "walletBalance": "66.17", "marginBalance": "66.17", "availableBalance": "66.23"}],
+            "positions": [{"symbol": "SOLUSDT", "positionAmt": "0.0"}],
+        }
+        with unittest.mock.patch.object(audit_mod, "cfg", cfg), \
+             unittest.mock.patch("exchange.create_connector", return_value=fconn_sl):
+            aud_live = audit_mod.run_audit(base_dir=self.tmp, check_live=True)
+        self.assertEqual(aud_live["live"]["equity_usdt"], 66.17)
+        self.assertFalse(any("has no attribute '_call'" in err for err in aud_live["issues"]))
 
 
 if __name__ == "__main__":
