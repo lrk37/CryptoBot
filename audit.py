@@ -153,6 +153,12 @@ def run_audit(base_dir: str = ".", check_live: bool = False) -> dict:
                         warnings.append(f"Local position {sym} in {pos_fn} has 0.0 positionAmt on Binance (may have just closed).")
                 if not ex_open and not positions:
                     passes.append("Exchange <-> local position state 100% in sync (0 open positions).")
+                if hasattr(conn, "ensure_symbol_setup"):
+                    if conn.ensure_symbol_setup("SOLUSDT", leverage=lev):
+                        passes.append(f"Live write & margin setup verified (SOLUSDT {lev}x {getattr(cfg, 'FUTURES_MARGIN_TYPE', 'ISOLATED')}).")
+                    else:
+                        err_m = getattr(conn, "last_entry_error", "") or "ensure_symbol_setup returned False"
+                        issues.append(f"Live Futures write/margin setup failed: {err_m}")
         except Exception as e:
             issues.append(f"Live Binance reconciliation check failed: {e}")
 

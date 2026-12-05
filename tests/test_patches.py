@@ -3606,6 +3606,7 @@ class TestHardeningRegressionSuite(InTempDir):
         self.assertIn("ADAUSDT LONG", startup_cards[0])
 
     def test_prelive_audit_fixes_volatility_adaptive_be_and_auditor(self):
+        import unittest.mock
         import exchange as ex_mod
         import audit as audit_mod
         from risk_manager import RiskManager
@@ -3709,11 +3710,19 @@ class TestHardeningRegressionSuite(InTempDir):
             "assets": [{"asset": "USDT", "walletBalance": "66.17", "marginBalance": "66.17", "availableBalance": "66.23"}],
             "positions": [{"symbol": "SOLUSDT", "positionAmt": "0.0"}],
         }
+        fc.futures_change_margin_type = lambda symbol, marginType: {"code": 200}
+        fc.futures_change_leverage = lambda symbol, leverage: {"leverage": leverage}
         with unittest.mock.patch.object(audit_mod, "cfg", cfg), \
              unittest.mock.patch("exchange.create_connector", return_value=fconn_sl):
             aud_live = audit_mod.run_audit(base_dir=self.tmp, check_live=True)
         self.assertEqual(aud_live["live"]["equity_usdt"], 66.17)
-        self.assertFalse(any("has no attribute '_call'" in err for err in aud_live["issues"]))
+        self.assertTrue(any("Live write & margin setup verified" in p for p in aud_live["passes"]))
+
+        # 6. Multi-Assets Mode (`multiAssetsMargin=True`) MUST fail closed when `FUTURES_MARGIN_TYPE=ISOLATED` (-4168 guard)
+        fc.futures_get_multi_assets_mode = lambda: {"multiAssetsMargin": True}
+        with unittest.mock.patch.object(ex_mod, "Client", return_value=fc):
+            with self.assertRaises(RuntimeError):
+                ex_mod.create_connector(cfg)
 
 
 if __name__ == "__main__":

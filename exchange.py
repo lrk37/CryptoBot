@@ -23,7 +23,7 @@ from typing import Optional, Set, Dict
 
 log = logging.getLogger(__name__)
 
-NON_RETRYABLE_CODES = {-1002, -2015, -2014, -2008, -2010, -2019, -2021, -1013, -2022, -4046, -4120, -4164, -5022}
+NON_RETRYABLE_CODES = {-1002, -2015, -2014, -2008, -2010, -2019, -2021, -1013, -2022, -4046, -4120, -4164, -4168, -5022}
 TERMINAL_ORDER_STATUSES = ('FILLED', 'CANCELED', 'EXPIRED', 'REJECTED', 'EXPIRED_IN_MATCH')
 NON_TERMINAL_ORDER_STATUSES = ('NEW', 'PENDING_NEW', 'PARTIALLY_FILLED')
 
@@ -109,6 +109,7 @@ class BinanceConnector:
         self._last_prices: Dict[str, float] = {}
         self._last_order_unsent = False
         self._last_oco_filter_rejected = False
+        self.last_entry_error: str = ""
         self._listing_age_cache: Dict[str, tuple] = {}
         self._funding_cache: Dict[str, float] = {}
         self._funding_cache_time: float = 0.0
@@ -1485,6 +1486,7 @@ class BinanceFuturesConnector(BinanceConnector):
         self._last_prices: Dict[str, float] = {}
         self._last_order_unsent = False
         self._last_oco_filter_rejected = False
+        self.last_entry_error: str = ""
         self._listing_age_cache: Dict[str, tuple] = {}
         self._funding_cache: Dict[str, float] = {}
         self._funding_cache_time: float = 0.0
@@ -1493,8 +1495,10 @@ class BinanceFuturesConnector(BinanceConnector):
         self._fapi_session = req_lib.Session()
         self._fapi_session.mount('https://', adapter)
         self._symbol_margin_lev_ready: Dict[str, tuple] = {}
+        self.last_entry_error: str = ""
 
         self._ensure_one_way_mode()
+        self._ensure_single_asset_for_isolated()
         lev = int(getattr(cfg, 'FUTURES_LEVERAGE', 2) or 2)
         mtype = getattr(cfg, 'FUTURES_MARGIN_TYPE', 'ISOLATED')
         mode = 'FUTURES TESTNET (with LIVE Market Data)' if cfg.USE_TESTNET else 'LIVE USD-M FUTURES'
@@ -1549,6 +1553,36 @@ class BinanceFuturesConnector(BinanceConnector):
             "Switch Position Mode to 'One-Way Mode' in Binance Futures settings before starting."
         )
 
+    def _ensure_single_asset_for_isolated(self):
+        """Fail-closed check that Multi-Assets Mode is OFF when `FUTURES_MARGIN_TYPE=ISOLATED` (avoids -4168 rejection)."""
+        mtype = str(getattr(self.cfg, 'FUTURES_MARGIN_TYPE', 'ISOLATED') or 'ISOLATED').upper()
+        if mtype != 'ISOLATED':
+            return
+        if not hasattr(self.client, 'futures_get_multi_assets_mode'):
+            return
+        # Skip on unmocked MagicMock attributes in unit tests unless returning a real dict
+        ma = self._retry(self.client.futures_get_multi_assets_mode)
+        if not isinstance(ma, dict) or 'multiAssetsMargin' not in ma:
+            return
+        if ma.get('multiAssetsMargin') is False:
+            return
+        if getattr(self.cfg, 'FUTURES_AUTO_SWITCH_SINGLE_ASSET', False) and hasattr(self.client, 'futures_change_multi_assets_mode'):
+            try:
+                self.client.futures_change_multi_assets_mode(multiAssetsMargin=False)
+                ma_after = self._retry(self.client.futures_get_multi_assets_mode)
+                if isinstance(ma_after, dict) and ma_after.get('multiAssetsMargin') is False:
+                    log.info("[FUTURES] Verified switch from Multi-Assets Mode to Single-Asset Mode")
+                    return
+            except Exception as e:
+                raise RuntimeError(
+                    f"[FUTURES FATAL] Account is in Multi-Assets Mode and cannot switch to Single-Asset Mode ({e}). "
+                    f"In Binance Futures -> Preferences -> Asset Mode, switch to 'Single-Asset Mode' (required for ISOLATED margin)."
+                ) from e
+        raise RuntimeError(
+            "[FUTURES FATAL] Binance Futures account is in Multi-Assets Mode (multiAssetsMargin=True), "
+            "which blocks ISOLATED margin (-4168). Switch Asset Mode to 'Single-Asset Mode' in Binance Futures Preferences."
+        )
+
     def ensure_symbol_setup(self, symbol: str, leverage: int = None) -> bool:
         """Set ISOLATED margin type and target leverage for `symbol` (cached once confirmed)."""
         raw_lev = leverage if leverage is not None else getattr(self.cfg, 'FUTURES_LEVERAGE', 2)
@@ -1566,9 +1600,11 @@ class BinanceFuturesConnector(BinanceConnector):
             except BinanceAPIException as e:
                 # -4046 = "No need to change margin type." (already set!)
                 if getattr(e, 'code', None) != -4046:
+                    self.last_entry_error = f"Margin setup ({mtype}) failed on {symbol}: {e}"
                     log.error(f"[FUTURES] Failed setting {mtype} margin for {symbol}: {e}")
                     return False
             except Exception as e:
+                self.last_entry_error = f"Margin setup ({mtype}) failed on {symbol}: {e}"
                 log.error(f"[FUTURES] Failed setting {mtype} margin for {symbol}: {e}")
                 return False
 
@@ -1577,6 +1613,7 @@ class BinanceFuturesConnector(BinanceConnector):
                 self._retry(self.client.futures_change_leverage, symbol=symbol, leverage=lev)
                 log.info(f"[FUTURES] {symbol} leverage set to {lev}x")
             except Exception as e:
+                self.last_entry_error = f"Leverage setup ({lev}x) failed on {symbol}: {e}"
                 log.error(f"[FUTURES] Failed setting {lev}x leverage for {symbol}: {e}")
                 return False
 
@@ -2006,6 +2043,7 @@ class BinanceFuturesConnector(BinanceConnector):
             self.invalidate_balance_cache()
             return order
         except Exception as e:
+            self.last_entry_error = f"Entry order failed on {symbol} ({order_side}): {e}"
             log.error(f"[FUTURES] Entry order failed {symbol} ({order_side}): {e}")
             return None
 

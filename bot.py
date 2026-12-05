@@ -968,7 +968,14 @@ class ScannerEngine:
                     else:
                         if buy_oid:
                             self._clear_pending_buy(symbol)
-                        log.error(f"[ENTRY FAILED] Market buy failed for {symbol}")
+                        err_detail = getattr(self.exchange, 'last_entry_error', '') or ''
+                        log.error(f"[ENTRY FAILED] Order failed for {symbol}" + (f" — {err_detail}" if err_detail else ""))
+                        if err_detail:
+                            self._alert_throttled(
+                                f"entry_err:{symbol}",
+                                f"🚨 Order rejected for {symbol}: {err_detail}",
+                                min_interval=1800.0,
+                            )
                         return False
 
                 if not self._order_is_terminal(order):
