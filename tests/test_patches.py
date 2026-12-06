@@ -3724,6 +3724,37 @@ class TestHardeningRegressionSuite(InTempDir):
             with self.assertRaises(RuntimeError):
                 ex_mod.create_connector(cfg)
 
+        # 7. Live DOGEUSDT ALGO cancel: force_params=True + per-algoId DELETE algoOrder fallback when bulk algoOpenOrders lags!
+        fc.futures_get_multi_assets_mode = lambda: {"multiAssetsMargin": False}
+        doge_algos = {
+            2000001817929769: {"algoId": 2000001817929769, "orderType": "STOP_MARKET", "algoStatus": "NEW", "triggerPrice": "0.05"},
+            2000001817929800: {"algoId": 2000001817929800, "orderType": "TAKE_PROFIT_MARKET", "algoStatus": "NEW", "triggerPrice": "0.04"},
+        }
+        seen_force_params = []
+        def _fapi_doge(method, path, signed=False, **kw):
+            data = kw.get("data") or {}
+            if method == "delete" and path == "algoOpenOrders":
+                seen_force_params.append(bool(kw.get("force_params")))
+                return {"code": 200}  # Simulate async bulk cancel lag where orders still read NEW right after!
+            if method == "get" and path == "openAlgoOrders":
+                return [v for v in doge_algos.values() if v["algoStatus"] == "NEW"]
+            if method == "delete" and path == "algoOrder":
+                seen_force_params.append(bool(kw.get("force_params")))
+                aid = int(data["algoId"])
+                if aid in doge_algos:
+                    doge_algos[aid]["algoStatus"] = "CANCELED"
+                return {"code": 200}
+            if method == "get" and path == "algoOrder":
+                return doge_algos.get(int(data["algoId"]))
+            raise RuntimeError(f"Unexpected {method} {path}")
+        fc._request_futures_api = _fapi_doge
+        fc.futures_cancel_all_open_orders = lambda symbol: {"code": 200}
+        with unittest.mock.patch.object(ex_mod, "Client", return_value=fc):
+            fconn_dg = ex_mod.create_connector(cfg)
+        self.assertTrue(fconn_dg.cancel_open_orders("DOGEUSDT"))
+        self.assertTrue(all(seen_force_params))
+        self.assertEqual(fconn_dg.get_oco_fill("DOGEUSDT", "ALGO:2000001817929769:2000001817929800")["status"], "CANCELED")
+
 
 if __name__ == "__main__":
     unittest.main()

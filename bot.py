@@ -1211,6 +1211,15 @@ class ScannerEngine:
         if hasattr(self.exchange, 'get_oco_fill'):
             oco_res = self.exchange.get_oco_fill(symbol, oco_id, since_ms=since_ms)
             st = (oco_res or {}).get('status', 'UNKNOWN')
+            if st == 'OPEN' and str(oco_id or '').startswith('ALGO:') and hasattr(self.exchange, '_cancel_single_algo_order'):
+                # Binance bulk algoOpenOrders cancel is asynchronous (~200-400ms); cancel explicit leg IDs and re-verify once
+                for tok in str(oco_id)[5:].split(':'):
+                    tok = tok.strip()
+                    if tok and tok.upper() != 'NONE' and tok.isdigit():
+                        self.exchange._cancel_single_algo_order(symbol, int(tok))
+                time.sleep(0.35)
+                oco_res = self.exchange.get_oco_fill(symbol, oco_id, since_ms=since_ms)
+                st = (oco_res or {}).get('status', 'UNKNOWN')
             if st in ('OPEN', 'UNKNOWN'):
                 self.risk_mgr.persist_positions()
                 log.warning(

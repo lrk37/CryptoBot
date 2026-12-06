@@ -2217,32 +2217,74 @@ class BinanceFuturesConnector(BinanceConnector):
     def market_sell(self, symbol, quantity, client_oid: str = None):
         return self.close_position_market(symbol, quantity, side='LONG', client_oid=client_oid)
 
-    def _cancel_algo_open_orders(self, symbol: str) -> bool:
-        """Cancel open conditional Algo orders (`DELETE /fapi/v1/algoOpenOrders`) when supported."""
+    def _cancel_single_algo_order(self, symbol: str, algo_id: int) -> bool:
+        """Cancel a specific conditional Algo order by `algoId` (`DELETE /fapi/v1/algoOrder` w/ query params)."""
         if not hasattr(self.client, '_request_futures_api'):
             return True
         try:
             self._retry(
                 self.client._request_futures_api,
                 'delete',
-                'algoOpenOrders',
+                'algoOrder',
                 True,
-                data={'symbol': symbol},
+                force_params=True,
+                data={'symbol': symbol, 'algoId': int(algo_id)},
             )
             return True
         except BinanceAPIException as e:
-            if getattr(e, 'code', None) in (-2011, -2013) or getattr(e, 'status_code', None) == 404:
+            if getattr(e, 'code', None) in (-2011, -2013):
                 return True
-            log.warning(f"Failed cancelling Futures algoOpenOrders for {symbol}: {e}")
+            log.warning(f"Failed cancelling Futures algoOrder {algo_id} for {symbol}: {e}")
             return False
+        except Exception as e:
+            log.warning(f"Failed cancelling Futures algoOrder {algo_id} for {symbol}: {e}")
+            return False
+
+    def _cancel_algo_open_orders(self, symbol: str) -> bool:
+        """Cancel open conditional Algo orders (`DELETE /fapi/v1/algoOpenOrders` with URL query params + per-algoId fallback)."""
+        if not hasattr(self.client, '_request_futures_api'):
+            return True
+        bulk_ok = False
+        try:
+            self._retry(
+                self.client._request_futures_api,
+                'delete',
+                'algoOpenOrders',
+                True,
+                force_params=True,
+                data={'symbol': symbol},
+            )
+            bulk_ok = True
+        except BinanceAPIException as e:
+            if getattr(e, 'code', None) in (-2011, -2013):
+                bulk_ok = True
+            else:
+                log.warning(f"Bulk Futures algoOpenOrders cancel failed for {symbol} ({e}); trying per-algoId cancel")
         except RuntimeError as e:
             if 'Unexpected' in str(e):
                 return True
             log.warning(f"Failed cancelling Futures algoOpenOrders for {symbol}: {e}")
-            return False
         except Exception as e:
             log.warning(f"Failed cancelling Futures algoOpenOrders for {symbol}: {e}")
-            return False
+
+        # Verify no conditional orders remain NEW (handles async propagation or proxy stripping DELETE body)
+        try:
+            rem = self._get_open_algo_orders_strict(symbol)
+            if rem:
+                all_ind_ok = True
+                for ao in rem:
+                    aid = ao.get('algoId')
+                    st_a = str(ao.get('algoStatus', 'NEW')).upper()
+                    if aid is not None and st_a in ('NEW', 'TRIGGERING'):
+                        if not self._cancel_single_algo_order(symbol, int(aid)):
+                            all_ind_ok = False
+                if all_ind_ok:
+                    time.sleep(0.25)
+                    return True
+                return False
+        except Exception:
+            pass
+        return bulk_ok
 
     def cancel_open_orders(self, symbol):
         ok_std = True
