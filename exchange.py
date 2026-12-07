@@ -23,7 +23,7 @@ from typing import Optional, Set, Dict
 
 log = logging.getLogger(__name__)
 
-NON_RETRYABLE_CODES = {-1002, -2015, -2014, -2008, -2010, -2019, -2021, -1013, -2022, -4046, -4120, -4164, -4168, -5022}
+NON_RETRYABLE_CODES = {-1002, -1117, -2015, -2014, -2008, -2010, -2019, -2021, -1013, -2022, -4046, -4120, -4164, -4168, -5022}
 TERMINAL_ORDER_STATUSES = ('FILLED', 'CANCELED', 'EXPIRED', 'REJECTED', 'EXPIRED_IN_MATCH')
 NON_TERMINAL_ORDER_STATUSES = ('NEW', 'PENDING_NEW', 'PARTIALLY_FILLED')
 
@@ -299,9 +299,13 @@ class BinanceConnector:
         if not client_oid:
             client_oid = self._new_client_order_id(symbol, side)
 
+        call_kwargs = dict(kwargs)
+        if self.is_futures or 'type' in call_kwargs:
+            call_kwargs.setdefault('side', side)
+
         for i in range(retries):
             try:
-                order = fn(symbol=symbol, newClientOrderId=client_oid, **kwargs)
+                order = fn(symbol=symbol, newClientOrderId=client_oid, **call_kwargs)
                 if order and not self.is_order_terminal(order):
                     reconciled = self._reconcile_order(symbol, client_oid)
                     if reconciled is not None:
@@ -311,7 +315,7 @@ class BinanceConnector:
                 return order
             except TypeError:
                 # Fallback for simplified test doubles that do not accept newClientOrderId
-                return fn(symbol=symbol, **kwargs)
+                return fn(symbol=symbol, **call_kwargs)
             except (BinanceOrderException, BinanceAPIException) as e:
                 code = getattr(e, 'code', None)
                 if isinstance(e, BinanceOrderException):

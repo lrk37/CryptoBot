@@ -3755,6 +3755,36 @@ class TestHardeningRegressionSuite(InTempDir):
         self.assertTrue(all(seen_force_params))
         self.assertEqual(fconn_dg.get_oco_fill("DOGEUSDT", "ALGO:2000001817929769:2000001817929800")["status"], "CANCELED")
 
+        # 8. CRITICAL FIX (-1117 Invalid side): _futures_market_entry and close_position_market MUST forward `side` ('BUY'/'SELL') to futures_create_order!
+        sent_fut_orders = []
+        def _strict_fut_create(**kw):
+            if kw.get("side") not in ("BUY", "SELL"):
+                raise RuntimeError(f"APIError(code=-1117): Invalid side ({kw})")
+            sent_fut_orders.append(kw)
+            return {"orderId": 777, "symbol": kw["symbol"], "status": "FILLED", "executedQty": kw["quantity"], "avgPrice": "10.0"}
+        fc.futures_create_order = _strict_fut_create
+        fc.futures_symbol_ticker = lambda symbol: {"price": "10.0"}
+        fc.futures_exchange_info = lambda: {
+            "symbols": [{
+                "symbol": "RIVERUSDT", "quoteAsset": "USDT", "contractType": "PERPETUAL", "status": "TRADING",
+                "filters": [
+                    {"filterType": "LOT_SIZE", "minQty": "1", "stepSize": "1"},
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.001"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "5.0"},
+                ],
+            }]
+        }
+        cfg_mkt = make_cfg(TRADING_MARKET="futures", FUTURES_LEVERAGE=3, USE_LIMIT_MAKER_ENTRY=False)
+        with unittest.mock.patch.object(ex_mod, "Client", return_value=fc):
+            fconn_rv = ex_mod.create_connector(cfg_mkt)
+        ord_sh = fconn_rv.open_futures_position("RIVERUSDT", side="SHORT", notional_usdt=20.0)
+        self.assertIsNotNone(ord_sh)
+        self.assertEqual(sent_fut_orders[-1]["side"], "SELL")
+        ord_cl = fconn_rv.close_position_market("RIVERUSDT", quantity=2.0, side="SHORT")
+        self.assertIsNotNone(ord_cl)
+        self.assertEqual(sent_fut_orders[-1]["side"], "BUY")
+        self.assertEqual(sent_fut_orders[-1]["reduceOnly"], "true")
+
 
 if __name__ == "__main__":
     unittest.main()
