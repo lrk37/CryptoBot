@@ -95,13 +95,25 @@ CTA_SPOT_MAJORS = [
     'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT',
     'LINKUSDT', 'SUIUSDT', 'AVAXUSDT', 'ADAUSDT',
 ]
-# Futures CTA universe restricted to the 13 liquid majors the 2Y backtest was validated on
-# (prevents trading 4h trend breakdowns on thin small-caps like FFUSDT after -50% crashes).
+# Futures CTA universe restricted to the 17 ultra-liquid Tier-1 majors (13 2Y-validated + BNB/DOGE/AAVE/LTC)
+# Pinned in scan_market() so temporary meme-coin volume spikes never push majors out of the Top 50,
+# while blocking illiquid 4h-funding micro-caps like FFUSDT from 4h CTA trend breakdowns.
 CTA_FUTURES_MAJORS_ONLY = os.getenv('CTA_FUTURES_MAJORS_ONLY', 'True').lower() in ('true', '1', 't')
 CTA_FUTURES_MAJORS = [
-    'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'ADAUSDT', 'AVAXUSDT', 'DOTUSDT',
-    'LINKUSDT', 'NEARUSDT', 'ATOMUSDT', 'APTUSDT', 'SUIUSDT', 'ARBUSDT',
+    'BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'SOLUSDT', 'XRPUSDT', 'DOGEUSDT',
+    'ADAUSDT', 'AVAXUSDT', 'LINKUSDT', 'AAVEUSDT', 'LTCUSDT', 'DOTUSDT',
+    'NEARUSDT', 'ATOMUSDT', 'APTUSDT', 'SUIUSDT', 'ARBUSDT',
 ]
+
+# --- 1d. Hybrid v5C: Crash-Safe Funding-Squeeze Contrarian (Futures Only, 1h Closed Bars) ---
+# Validated 2Y (+153.8% vs +120.4% baseline, MaxDD lowered 30.0% -> 26.0%, 60.6% WR, 0 liquidations)
+ENABLE_FUNDING_SQUEEZE_ENGINE = os.getenv('ENABLE_FUNDING_SQUEEZE_ENGINE', 'True').lower() in ('true', '1', 't')
+FUNDING_SQUEEZE_LONG_MAX_PCT = float(os.getenv('FUNDING_SQUEEZE_LONG_MAX_PCT', '-0.030'))   # <= -0.030% / 8h equiv
+FUNDING_SQUEEZE_SHORT_MIN_PCT = float(os.getenv('FUNDING_SQUEEZE_SHORT_MIN_PCT', '0.035'))  # >= +0.035% / 8h equiv
+FUNDING_SQUEEZE_LONG_MAX_RSI = float(os.getenv('FUNDING_SQUEEZE_LONG_MAX_RSI', '32.0'))
+FUNDING_SQUEEZE_SHORT_MIN_RSI = float(os.getenv('FUNDING_SQUEEZE_SHORT_MIN_RSI', '70.0'))
+FUNDING_SQUEEZE_CRASH_GUARD_PCT = float(os.getenv('FUNDING_SQUEEZE_CRASH_GUARD_PCT', '22.0'))
+FUNDING_SQUEEZE_MIN_VOLUME_USDT = float(os.getenv('FUNDING_SQUEEZE_MIN_VOLUME_USDT', '50000000'))
 
 # --- 2. Strategy & Dual-Timeframe Scanner Settings ---
 ENABLE_SCANNER = True

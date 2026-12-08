@@ -3808,6 +3808,260 @@ class TestHardeningRegressionSuite(InTempDir):
         self.assertIsNotNone(ord_cl)
         self.assertEqual(sent_fut_orders[-1]["side"], "BUY")
         self.assertEqual(sent_fut_orders[-1]["reduceOnly"], "true")
+        self.assertEqual(sent_fut_orders[-1].get("newOrderRespType"), "RESULT")
+
+    def test_v5c_futures_execution_fixes_and_funding_squeeze_suite(self):
+        """Regression suite for the 6 live Futures execution bug fixes, CTA major pinning, 4h funding normalization, and Hybrid v5C."""
+        import unittest.mock
+        import exchange as ex_mod
+        import bot as bot_mod
+        from binance.exceptions import BinanceAPIException
+        from risk_manager import RiskManager
+        from scanner import MarketScanner, ScanResult
+
+        class _MockResp:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+                self.text = json.dumps(payload)
+            def json(self):
+                return self._payload
+
+        def _api_err(code, msg="err"):
+            return BinanceAPIException(_MockResp(400, {"code": code, "msg": msg}), 400, json.dumps({"code": code, "msg": msg}))
+
+        cfg = make_cfg(
+            TRADING_MARKET="futures",
+            FUTURES_LEVERAGE=3,
+            FUTURES_APLUS_LEVERAGE=5,
+            FUTURES_MARGIN_TYPE="ISOLATED",
+            USE_LIMIT_MAKER_ENTRY=True,
+            USE_RISK_BASED_SIZING=True,
+            USE_EXCHANGE_OCO=True,
+            MAX_OPEN_TRADES=2,
+            MAX_TRADE_USDT=0.0,
+            ENABLE_CTA_TREND_ENGINE=True,
+            CTA_FUTURES_MAJORS_ONLY=True,
+            CTA_FUTURES_MAJORS=["BTCUSDT", "ETHUSDT", "SOLUSDT", "ADAUSDT", "LINKUSDT"],
+            ENABLE_FUNDING_SQUEEZE_ENGINE=True,
+            STRATEGY_MODE="capitulation",
+        )
+
+        # 1. Separate margin/leverage cache (3x -> 5x does NOT re-call marginType) + -4047 orphan order recovery
+        margin_calls = []
+        lev_calls = []
+        cancel_calls = []
+        fc = types.SimpleNamespace(
+            session=types.SimpleNamespace(mount=lambda *a, **k: None),
+            futures_time=lambda: {"serverTime": int(time.time() * 1000)},
+            futures_get_position_mode=lambda: {"dualSidePosition": False},
+            futures_get_multi_assets_mode=lambda: {"multiAssetsMargin": False},
+            futures_position_information=lambda symbol: [{"symbol": symbol, "positionAmt": "0"}],
+            futures_cancel_all_open_orders=lambda symbol: cancel_calls.append(symbol) or {"code": 200},
+            futures_change_leverage=lambda symbol, leverage: lev_calls.append((symbol, leverage)) or {"leverage": leverage},
+            futures_exchange_info=lambda: {
+                "symbols": [{
+                    "symbol": "ETHUSDT", "quoteAsset": "USDT", "contractType": "PERPETUAL", "status": "TRADING",
+                    "filters": [
+                        {"filterType": "LOT_SIZE", "minQty": "0.001", "stepSize": "0.001"},
+                        {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                        {"filterType": "MIN_NOTIONAL", "notional": "20.0"},
+                    ],
+                }]
+            },
+            futures_symbol_ticker=lambda symbol: {"price": "2000.0"},
+            futures_order_book=lambda symbol, limit=5: {"bids": [["1999.5", "10"]], "asks": [["2000.5", "10"]]},
+            futures_get_all_orders=lambda symbol, limit=20: [
+                {"orderId": 101, "symbol": symbol, "side": "SELL", "status": "FILLED", "executedQty": "0.02", "avgPrice": "2050.0", "updateTime": 2_000_000_000_000, "type": "MARKET"},
+                {"orderId": 102, "symbol": symbol, "side": "BUY", "status": "FILLED", "executedQty": "0.02", "avgPrice": "1950.0", "updateTime": 2_000_000_000_500, "type": "TAKE_PROFIT_MARKET"},
+            ],
+        )
+        first_4047 = {"raised": False}
+        def _chg_margin(symbol, marginType):
+            margin_calls.append((symbol, marginType))
+            if symbol == "ETHUSDT" and not first_4047["raised"]:
+                first_4047["raised"] = True
+                raise _api_err(-4047, "Margin type cannot be changed if there exists open orders.")
+            return {"code": 200}
+        fc.futures_change_margin_type = _chg_margin
+
+        with unittest.mock.patch.object(ex_mod, "Client", return_value=fc):
+            fconn = ex_mod.create_connector(cfg)
+
+        # -4047 with 0 position cancels orphan open orders and succeeds; subsequent 3x->5x skips marginType!
+        self.assertTrue(fconn.ensure_symbol_setup("ETHUSDT", leverage=3))
+        self.assertEqual(cancel_calls, ["ETHUSDT"])
+        self.assertEqual(len(margin_calls), 2)
+        self.assertTrue(fconn.ensure_symbol_setup("ETHUSDT", leverage=5))
+        self.assertEqual(len(margin_calls), 2)  # NOT re-called on 3x->5x switch!
+        self.assertEqual(lev_calls, [("ETHUSDT", 3), ("ETHUSDT", 5)])
+
+        # 2. BinanceFuturesConnector.get_last_sell_fill uses futures_get_all_orders & BUY side for SHORTs
+        sh_fill = fconn.get_last_sell_fill("ETHUSDT", since_ms=1_900_000_000_000, side="SHORT")
+        self.assertIsNotNone(sh_fill)
+        self.assertEqual(sh_fill["price"], 1950.0)
+        self.assertEqual(sh_fill["order_id"], 102)
+        lg_fill = fconn.get_last_sell_fill("ETHUSDT", since_ms=1_900_000_000_000, side="LONG")
+        self.assertIsNotNone(lg_fill)
+        self.assertEqual(lg_fill["price"], 2050.0)
+
+        # 3. Non--5022 GTX rejection (e.g. -2019 insufficient margin) MUST NOT fire a second doomed Market order!
+        gtx_calls = []
+        def _gtx_2019(**kw):
+            gtx_calls.append(kw.get("type"))
+            raise _api_err(-2019, "Margin is insufficient.")
+        fc.futures_create_order = _gtx_2019
+        res_2019 = fconn.open_futures_position("ETHUSDT", side="LONG", notional_usdt=25.0, leverage=3)
+        self.assertIsNone(res_2019)
+        self.assertEqual(gtx_calls, ["LIMIT"])  # Aborted cleanly, zero redundant MARKET call!
+        self.assertTrue(fconn.last_order_confirmed_unsent)
+
+        # 4. Funding interval normalization: 4h FFUSDT -0.0229% -> -0.0458% 8h-equivalent!
+        def _mock_fapi_get(url, params=None, timeout=3.0):
+            if "fundingInfo" in url:
+                return _MockResp(200, [{"symbol": "FFUSDT", "fundingIntervalHours": 4}])
+            if "premiumIndex" in url:
+                return _MockResp(200, [
+                    {"symbol": "FFUSDT", "lastFundingRate": "-0.000229"},
+                    {"symbol": "SOLUSDT", "lastFundingRate": "-0.000400"},
+                ])
+            return _MockResp(200, [])
+        fconn._fapi_session.get = _mock_fapi_get
+        ff_8h = fconn.get_funding_8h_equiv_cached("FFUSDT")
+        sol_8h = fconn.get_funding_8h_equiv_cached("SOLUSDT")
+        self.assertAlmostEqual(ff_8h, -0.0458, places=4)
+        self.assertAlmostEqual(sol_8h, -0.0400, places=4)
+
+        # 5. scan_market() pins CTA_FUTURES_MAJORS even when higher-volume meme coins fill MAX_SCAN_CANDIDATES!
+        syms = [f"MEME{i:02d}USDT" for i in range(10)] + ["BTCUSDT", "ETHUSDT", "SOLUSDT", "ADAUSDT", "LINKUSDT"]
+        ticks = {f"MEME{i:02d}USDT": {"quoteVolume": str(500_000_000 + i * 1_000_000)} for i in range(10)}
+        for m_sym in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "ADAUSDT", "LINKUSDT"):
+            ticks[m_sym] = {"quoteVolume": "25000000"}  # Lower than memes so top-5 would drop them without pinning!
+        ex_pin = types.SimpleNamespace(get_all_usdt_symbols=lambda: syms, get_24h_tickers=lambda: ticks)
+        cfg_pin = make_cfg(
+            TRADING_MARKET="futures", MAX_SCAN_CANDIDATES=5, MIN_SCAN_VOLUME_USDT=20_000_000,
+            ENABLE_CTA_TREND_ENGINE=True, CTA_FUTURES_MAJORS_ONLY=True,
+            CTA_FUTURES_MAJORS=["BTCUSDT", "ETHUSDT", "SOLUSDT", "ADAUSDT", "LINKUSDT"],
+            SNIPE_BLACKLIST=[],
+        )
+        sc_pin = MarketScanner(ex_pin, cfg_pin)
+        seen_pin = []
+        sc_pin._analyze_symbol = lambda s, btc_regime=None: seen_pin.append(s) or None
+        sc_pin.scan_market(btc_regime="BEARISH")
+        for m_sym in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "ADAUSDT", "LINKUSDT"):
+            self.assertIn(m_sym, seen_pin)
+
+        # 6. Hybrid v5C Funding-Squeeze Contrarian: Short-Squeeze LONG allowed in Bear BTC, blocks -25% crash, SHORT Bear-gated
+        idx_1h = pd.date_range("2026-12-01", periods=60, freq="1h", tz="UTC")
+        base_px = np.linspace(100.0, 96.0, 60)
+        df_sqz = pd.DataFrame({
+            "open": base_px, "high": base_px + 0.8, "low": base_px - 0.8,
+            "close": base_px, "volume": 1000.0, "quote_vol": 100000.0,
+        }, index=idx_1h)
+        # Drop closed bar iloc[-2] below Lower BB with RSI <= 32, within -22% crash guard (-12%)
+        df_sqz.iloc[-2, df_sqz.columns.get_loc("close")] = 88.0
+        df_sqz.iloc[-2, df_sqz.columns.get_loc("low")] = 87.5
+        df_sqz.iloc[-1, df_sqz.columns.get_loc("close")] = 88.1
+        df_sqz.iloc[-1, df_sqz.columns.get_loc("high")] = 88.2
+        df_sqz.iloc[-1, df_sqz.columns.get_loc("low")] = 87.8
+
+        ex_fs = types.SimpleNamespace(
+            get_funding_8h_equiv_cached=lambda s: -0.045,
+            get_candles=lambda s, interval="1h", limit=500: df_sqz,
+            get_listing_age_days=lambda s, min_days=60: 200,
+            get_spread_pct=lambda s: 0.05,
+            get_orderbook_imbalance=lambda s, depth=10: 1.2,
+        )
+        sc_fs = MarketScanner(ex_fs, cfg)
+        fs_long = sc_fs._analyze_funding_squeeze_1h("SOLUSDT", direction="both", btc_regime="BEARISH")
+        self.assertIsNotNone(fs_long)
+        self.assertEqual(fs_long.side, "LONG")
+        self.assertEqual(fs_long.candidate_type, "funding_squeeze")
+        self.assertTrue(sc_fs._is_regime_allowed(fs_long, "BEARISH", is_futures=True))
+
+        # Crash guard: -28% 24h dump MUST be hard-blocked!
+        df_crash = df_sqz.copy()
+        df_crash.iloc[-2, df_crash.columns.get_loc("close")] = 70.0
+        df_crash.iloc[-2, df_crash.columns.get_loc("low")] = 69.5
+        df_crash.iloc[-1, df_crash.columns.get_loc("close")] = 70.1
+        ex_fs.get_candles = lambda s, interval="1h", limit=500: df_crash
+        self.assertIsNone(sc_fs._analyze_funding_squeeze_1h("SOLUSDT", direction="both", btc_regime="BEARISH"))
+
+        # Long-Squeeze SHORT: blocked in BULLISH BTC, allowed in BEARISH BTC!
+        df_sh = df_sqz.copy()
+        up_px = np.linspace(100.0, 105.0, 60)
+        df_sh["open"] = up_px; df_sh["high"] = up_px + 0.8; df_sh["low"] = up_px - 0.8; df_sh["close"] = up_px
+        df_sh.iloc[-2, df_sh.columns.get_loc("close")] = 114.0
+        df_sh.iloc[-2, df_sh.columns.get_loc("high")] = 114.5
+        df_sh.iloc[-1, df_sh.columns.get_loc("close")] = 113.9
+        df_sh.iloc[-1, df_sh.columns.get_loc("low")] = 113.7
+        df_sh.iloc[-1, df_sh.columns.get_loc("high")] = 114.1
+        ex_fs.get_funding_8h_equiv_cached = lambda s: 0.045
+        ex_fs.get_candles = lambda s, interval="1h", limit=500: df_sh
+        self.assertIsNone(sc_fs._analyze_funding_squeeze_1h("SOLUSDT", direction="both", btc_regime="BULLISH"))
+        fs_short = sc_fs._analyze_funding_squeeze_1h("SOLUSDT", direction="both", btc_regime="BEARISH")
+        self.assertIsNotNone(fs_short)
+        self.assertEqual(fs_short.side, "SHORT")
+        self.assertTrue(sc_fs._is_regime_allowed(fs_short, "BEARISH", is_futures=True))
+        self.assertFalse(sc_fs._is_regime_allowed(fs_short, "BULLISH", is_futures=True))
+
+        # 7. -2021 Immediate-Trigger during _sync_oco_stop closes immediately when mark already breached SL!
+        rm = RiskManager(cfg)
+        closed_calls = []
+        ex_2021 = types.SimpleNamespace(
+            is_futures=True,
+            last_oco_immediate_trigger=True,
+            last_oco_filter_rejected=False,
+            cancel_open_orders=lambda s: True,
+            get_open_orders_strict=lambda s: [],
+            get_asset_balance_fresh=lambda s, side="LONG": 1.0,
+            get_asset_total=lambda s, side="LONG": 1.0,
+            create_oco_sell=lambda *a, **k: None,
+            get_mark_price=lambda s: 94.0,  # Already below SL 95.0!
+            get_price=lambda s: 94.0,
+        )
+        pos_2021 = rm.open_position("SOLUSDT", entry_price=100.0, quantity=1.0, kind="scanner", side="LONG")
+        pos_2021.stop_loss = 95.0
+        pos_2021.take_profit = 105.0
+        pos_2021.details["oco_needs_sync"] = True
+        with unittest.mock.patch.object(bot_mod, "cfg", cfg):
+            eng = bot_mod.ScannerEngine(ex_2021, rm, FakeNotifier())
+            eng._close_position = lambda sym, p, px, rsn: closed_calls.append((sym, px, rsn))
+            eng._sync_oco_stop("SOLUSDT", pos_2021, curr_price=96.0)
+        self.assertEqual(closed_calls, [("SOLUSDT", 94.0, "STOP_LOSS")])
+
+        # 8. Dynamic _get_min_notional ($20 on ETHUSDT) is respected during Futures risk sizing!
+        rm.close_position("SOLUSDT", exit_price=94.0, exit_reason="STOP_LOSS")
+        opened_notionals = []
+        ex_dyn = types.SimpleNamespace(
+            is_futures=True,
+            get_usdt_balance=lambda: 67.57,
+            get_portfolio_value=lambda **k: 67.57,
+            _get_min_notional=lambda s: 20.0 if s == "ETHUSDT" else 5.0,
+            is_affordable_entry_notional=lambda s, n, ref_price=0.0: n >= (20.0 if s == "ETHUSDT" else 5.0),
+            new_client_order_id=lambda s, side: "cb-test-eth",
+            open_futures_position=lambda s, side="LONG", notional_usdt=0.0, **k: opened_notionals.append(notional_usdt) or {
+                "orderId": 1, "status": "FILLED", "executedQty": str(round(notional_usdt / 2000.0, 4)), "avgPrice": "2000.0"
+            },
+            avg_fill_price=lambda o: 2000.0,
+            net_executed_qty=lambda o, s: float(o["executedQty"]),
+            is_order_terminal=lambda o: True,
+            create_oco_sell=lambda *a, **k: {"orderListId": "ALGO:1:2"},
+            get_candles=lambda *a, **k: None,
+        )
+        rm_dyn = RiskManager(cfg)
+        with unittest.mock.patch.object(bot_mod, "cfg", cfg):
+            eng_dyn = bot_mod.ScannerEngine(ex_dyn, rm_dyn, FakeNotifier())
+            # Tight 12% CTA SL would size 3.5% risk -> $19.70 notional (< $20 ETH MIN_NOTIONAL); dynamic floor bumps to $21.00!
+            res_eth = ScanResult(
+                symbol="ETHUSDT", score=90.0, raw_score=90.0, pump_penalty=0.0, reason="CTA test",
+                close_price=2000.0, rsi=55.0, volume_ratio=1.8, pct_change_24h=3.0, atr=70.0,
+                breakout_atr_ratio=1.2, bid_ask_ratio=1.1, last_closed_time=int(time.time()),
+                candidate_type="cta_trend", timeframe="4h", side="LONG", is_aplus=False,
+            )
+            self.assertTrue(eng_dyn._execute_entry(res_eth))
+        self.assertEqual(len(opened_notionals), 1)
+        self.assertGreaterEqual(opened_notionals[0], 21.0)
 
 
 if __name__ == "__main__":

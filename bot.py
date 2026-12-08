@@ -289,6 +289,11 @@ class ScannerEngine:
                     if cand_side == 'SHORT' and btc_status != 'BEARISH':
                         log.info(f"[SCANNER ENGINE] BTC regime {btc_status} - skipping CTA SHORT trend for {symbol}")
                         continue
+                elif cand_type == 'funding_squeeze':
+                    # Hybrid v5C: Short-Squeeze LONGs (extreme negative funding) allowed in any regime; Long-Squeeze SHORTs require BEARISH BTC
+                    if cand_side == 'SHORT' and btc_status != 'BEARISH':
+                        log.info(f"[SCANNER ENGINE] BTC regime {btc_status} - skipping Funding-Squeeze SHORT for {symbol}")
+                        continue
                 else:
                     # 1b. Block counter-trend Extreme Climax SHORTs during confirmed BTC Bull uptrends
                     if cand_side == 'SHORT' and btc_status == 'BULLISH' and getattr(cfg, 'FUTURES_BLOCK_SHORTS_IN_BULL_BTC', True):
@@ -798,7 +803,16 @@ class ScannerEngine:
         else:
             usable_bal = bal * avail_cap_pct
             usdt_amount = min(usable_bal, max_usdt)
-        min_notional = 5.25 if is_fut else float(getattr(cfg, 'MIN_NOTIONAL_USDT', 11.0) or 11.0)
+        if is_fut:
+            ex_min_not = 5.0
+            if hasattr(self.exchange, '_get_min_notional'):
+                try:
+                    ex_min_not = float(self.exchange._get_min_notional(symbol) or 5.0)
+                except Exception:
+                    ex_min_not = 5.0
+            min_notional = max(5.25, ex_min_not * 1.05)
+        else:
+            min_notional = float(getattr(cfg, 'MIN_NOTIONAL_USDT', 11.0) or 11.0)
         min_margin = (min_notional / lev) if is_fut else min_notional
 
         if getattr(cfg, 'USE_RISK_BASED_SIZING', False) and price > 0 and usdt_amount >= min_margin:
@@ -1178,7 +1192,12 @@ class ScannerEngine:
                 open_orders = self.exchange.get_open_orders_strict(symbol)
                 if open_orders is not None and len(open_orders) == 0:
                     oco_gone = True
-                    fill = self.exchange.get_last_sell_fill(symbol, int(pos.open_time * 1000) - 60_000)
+                    try:
+                        fill = self.exchange.get_last_sell_fill(
+                            symbol, int(pos.open_time * 1000) - 60_000, side=getattr(pos, 'side', 'LONG')
+                        )
+                    except TypeError:
+                        fill = self.exchange.get_last_sell_fill(symbol, int(pos.open_time * 1000) - 60_000)
 
             if oco_gone:
                 has_valid_fill = bool(
@@ -1235,7 +1254,10 @@ class ScannerEngine:
                 return self._process_oco_fill(symbol, pos, oco_id, oco_res)
             return 'CLEAR'
 
-        fill = self.exchange.get_last_sell_fill(symbol, since_ms)
+        try:
+            fill = self.exchange.get_last_sell_fill(symbol, since_ms, side=getattr(pos, 'side', 'LONG'))
+        except TypeError:
+            fill = self.exchange.get_last_sell_fill(symbol, since_ms)
         if fill and float(fill.get('qty', pos.quantity) if fill.get('qty') is not None else pos.quantity) > 0:
             return self._process_oco_fill(symbol, pos, oco_id, fill)
         return 'CLEAR'
@@ -1526,6 +1548,35 @@ class ScannerEngine:
             pos.details.pop('_zero_bal_checks', None)
             oco_qty = min(actual_qty, pos.quantity)
             oco = self._create_protective_order(symbol, oco_qty, pos.take_profit, pos.stop_loss, side=pos_side)
+            if oco is None and getattr(self.exchange, 'last_oco_immediate_trigger', False):
+                # -2021: MARK_PRICE crossed or touched our new stop right after cancelling the old bracket!
+                try:
+                    fresh_px = (
+                        self.exchange.get_mark_price(symbol)
+                        if (self._is_futures() and hasattr(self.exchange, 'get_mark_price'))
+                        else self.exchange.get_price(symbol)
+                    )
+                except Exception:
+                    fresh_px = curr_price
+                breached = (
+                    (fresh_px >= pos.stop_loss) if is_short_pos else (fresh_px <= pos.stop_loss)
+                ) if fresh_px > 0 else False
+                if breached:
+                    log.warning(
+                        f"[OCO SYNC -2021 EXIT] {symbol} ({pos_side}) mark {fresh_px:.6f} already breached "
+                        f"SL {pos.stop_loss:.6f} after cancel -> closing immediately to avoid unprotected position!"
+                    )
+                    self._close_position(symbol, pos, fresh_px, "STOP_LOSS")
+                    return
+                # Brief wick flickered back inside: nudge stop 0.25% safely outside mark and restore exchange STOP_MARKET now
+                if fresh_px > 0:
+                    nudged_sl = (fresh_px * 1.0025) if is_short_pos else (fresh_px * 0.9975)
+                    oco = self._create_protective_order(symbol, oco_qty, pos.take_profit, nudged_sl, side=pos_side)
+                    if oco and oco.get('orderListId') is not None:
+                        pos.stop_loss = nudged_sl
+                        self._record_or_rollback_oco(symbol, pos, oco, nudged_sl, tag="OCO SYNC -2021 NUDGE")
+                        log.info(f"[OCO SYNC] {symbol} recovered -2021 with nudged exchange SL {nudged_sl:.6f}")
+                        return
             if oco is None and getattr(self.exchange, 'last_oco_filter_rejected', False):
                 pos.details.pop('oco_order_list_id', None)
                 pos.details.pop('oco_stop_loss', None)
