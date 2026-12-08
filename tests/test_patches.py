@@ -433,6 +433,30 @@ class TestScanner(unittest.TestCase):
         sc = MarketScanner(ex, cfg)
         self.assertIsNone(sc._analyze_symbol_tf("AAAUSDT", "15m"))
 
+    def test_futures_cta_restricted_to_validated_majors(self):
+        """Live FFUSDT regression: 4h CTA trend must only evaluate the 13 backtest-validated majors on Futures."""
+        from scanner import MarketScanner
+        calls = []
+
+        def _candles(sym, *a, **k):
+            calls.append(sym)
+            return None
+
+        ex = types.SimpleNamespace(get_candles=_candles)
+        cfg = make_cfg(
+            ENABLE_CTA_TREND_ENGINE=True, CTA_FUTURES_MAJORS_ONLY=True,
+            CTA_FUTURES_MAJORS=["BTCUSDT", "SOLUSDT"], TRADING_MARKET="futures",
+        )
+        sc = MarketScanner(ex, cfg)
+        self.assertIsNone(sc._analyze_cta_trend_4h("FFUSDT", is_futures=True, direction="both"))
+        self.assertEqual(calls, [])  # small-cap never even fetched
+        sc._analyze_cta_trend_4h("SOLUSDT", is_futures=True, direction="both")
+        self.assertEqual(calls, ["SOLUSDT"])
+        # Opt-out restores the full universe
+        cfg_off = make_cfg(ENABLE_CTA_TREND_ENGINE=True, CTA_FUTURES_MAJORS_ONLY=False, TRADING_MARKET="futures")
+        MarketScanner(ex, cfg_off)._analyze_cta_trend_4h("FFUSDT", is_futures=True, direction="both")
+        self.assertEqual(calls, ["SOLUSDT", "FFUSDT"])
+
 
 # =============================================================== bot monitor / OCO handling
 class FakeNotifier:

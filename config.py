@@ -95,6 +95,13 @@ CTA_SPOT_MAJORS = [
     'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT',
     'LINKUSDT', 'SUIUSDT', 'AVAXUSDT', 'ADAUSDT',
 ]
+# Futures CTA universe restricted to the 13 liquid majors the 2Y backtest was validated on
+# (prevents trading 4h trend breakdowns on thin small-caps like FFUSDT after -50% crashes).
+CTA_FUTURES_MAJORS_ONLY = os.getenv('CTA_FUTURES_MAJORS_ONLY', 'True').lower() in ('true', '1', 't')
+CTA_FUTURES_MAJORS = [
+    'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'ADAUSDT', 'AVAXUSDT', 'DOTUSDT',
+    'LINKUSDT', 'NEARUSDT', 'ATOMUSDT', 'APTUSDT', 'SUIUSDT', 'ARBUSDT',
+]
 
 # --- 2. Strategy & Dual-Timeframe Scanner Settings ---
 ENABLE_SCANNER = True

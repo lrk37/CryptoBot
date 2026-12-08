@@ -215,6 +215,10 @@ class MarketScanner:
             majors = set(getattr(self.cfg, 'CTA_SPOT_MAJORS', ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'LINKUSDT', 'SUIUSDT', 'AVAXUSDT', 'ADAUSDT']))
             if symbol not in majors:
                 return None
+        if is_futures and getattr(self.cfg, 'CTA_FUTURES_MAJORS_ONLY', False):
+            fut_majors = set(getattr(self.cfg, 'CTA_FUTURES_MAJORS', []) or [])
+            if fut_majors and symbol not in fut_majors:
+                return None
         try:
             tf = getattr(self.cfg, 'CTA_TREND_INTERVAL', '4h')
             donch_bars = max(20, int(getattr(self.cfg, 'CTA_DONCHIAN_BARS', 120) or 120))
