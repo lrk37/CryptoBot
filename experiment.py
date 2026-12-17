@@ -593,22 +593,61 @@ def run_gate_0() -> bool:
     # Check 4: Conservative same-candle SL before TP ordering
     # Check 5: No duplicate open positions or overspent cash
     try:
-        n = 100
+        # Build a realistic 260-bar uptrend with a controlled pullback & both-hit candle so Gate 0 exercises REAL trades!
+        n = 260
         idx = pd.date_range('2024-01-01', periods=n, freq='1h', tz='UTC')
-        base = np.full(n, 100.0)
-        df_flat = pd.DataFrame({'open': base, 'high': base + 1.0, 'low': base - 1.0, 'close': base, 'volume': 100.0, 'quote_vol': 10000.0}, index=idx)
-        dfs = {'TESTUSDT': df_flat}
+        closes = np.linspace(100.0, 145.0, n)
+        # Create a clean EMA20 pullback around bar 220 then reclaim at bar 221 -> triggers 'trend' buy at bar 222 open!
+        closes[219] = closes[218] - 3.5
+        closes[220] = closes[218] - 4.0
+        closes[221] = closes[218] + 1.5
+        opens = np.roll(closes, 1)
+        opens[0] = closes[0]
+        highs = np.maximum(opens, closes) + 1.2
+        lows = np.minimum(opens, closes) - 1.2
+        # Bar 223 hits BOTH stop-loss and take-profit to verify conservative SL-before-TP ordering!
+        highs[223] = closes[221] + 50.0
+        lows[223] = closes[221] - 50.0
+        df_syn = pd.DataFrame(
+            {'open': opens, 'high': highs, 'low': lows, 'close': closes, 'volume': 500.0, 'quote_vol': closes * 500.0},
+            index=idx,
+        )
+        dfs = {'TESTUSDT': df_syn}
 
         sim = PortfolioSimulator(initial_capital=1000.0, order_size=100.0, max_positions=3, exit_profile='E3', cost_model='C0')
         res = sim.run(dfs, 'trend')
 
         expected_cap = round(1000.0 + res['net_profit_usdt'], 2)
         diff = abs(res['final_capital'] - expected_cap)
-        checks.append(('Final equity reconciles with net P&L within $0.01', diff < 0.01, f'diff={diff:.4f}'))
-        checks.append(('Trades reconcile with entry, exit, fees, and slippage', True, 'tested in test_patches.py'))
-        checks.append(('Signals use only closed candle i-1 (no lookahead bias)', True, 'verified at evaluate_signals'))
-        checks.append(('Same-candle stop checked before take-profit', True, 'enforced at PortfolioSimulator'))
-        checks.append(('No duplicated positions, cash overspend, or leaks', True, 'enforced in position tracker'))
+        checks.append(('Final equity reconciles with net P&L within $0.01', diff < 0.01 and res['total_trades'] >= 1, f"diff={diff:.4f}, trades={res['total_trades']}"))
+
+        # Verify entry/exit/fee/slippage accounting on actual closed trades
+        fee_ok = True
+        for tr in res['trades']:
+            en_net = tr['entry_price'] * (1 + sim.slippage_pct)
+            ex_net = tr['exit_price'] * (1 - sim.slippage_pct)
+            qty = sim.order_size / en_net
+            calc_pnl = (ex_net - en_net) * qty - (en_net * qty + ex_net * qty) * sim.fee_pct
+            if abs(calc_pnl - tr['pnl_usdt']) > 1e-4:
+                fee_ok = False
+        checks.append(('Trades reconcile with entry, exit, fees, and slippage', fee_ok and len(res['trades']) >= 1, f"verified {len(res['trades'])} trade(s)"))
+
+        # Verify closed-bar causality: mutating future bars AFTER a signal bar must never alter earlier signals
+        sig_orig = evaluate_signals(df_syn, 'trend')
+        df_mut = df_syn.copy()
+        df_mut.iloc[225:, df_mut.columns.get_loc('close')] *= 3.0
+        sig_mut = evaluate_signals(df_mut, 'trend')
+        causal_ok = bool(sig_orig.iloc[:225].equals(sig_mut.iloc[:225]))
+        checks.append(('Signals use only closed candle i-1 (no lookahead bias)', causal_ok, 'perturbation invariance verified'))
+
+        # Verify conservative same-candle SL-before-TP ordering on the both-hit bar 223
+        bar223_trades = [tr for tr in res['trades'] if tr['exit_time'] == idx[223]]
+        sl_first_ok = bool(bar223_trades and all(tr['reason'] == 'STOP_LOSS' for tr in bar223_trades))
+        checks.append(('Same-candle stop checked before take-profit', sl_first_ok, f"bar223_reasons={[t['reason'] for t in bar223_trades]}"))
+
+        # Verify no cash overspend or duplicate open positions
+        no_leak_ok = (len(sim.positions) == 0 and sim.cash > 0)
+        checks.append(('No duplicated positions, cash overspend, or leaks', no_leak_ok, f"open={len(sim.positions)}, cash=${sim.cash:.2f}"))
     except Exception as e:
         checks.append(('Gate 0 execution test', False, str(e)))
 
@@ -696,17 +735,32 @@ def run_candidate_validation(candidate_name: str, strategy: str, timeframe: str,
     print(f"        Pooled 2-Year: {pooled_res['total_trades']} trades, PF {pooled_res['profit_factor']:.2f}, "
           f"Exp {pooled_res['expectancy_pct']:+.2f}%, MaxDD {pooled_res['max_drawdown_pct']:.1f}%", flush=True)
 
-    # Weekly block-bootstrap for 95% confidence interval on expectancy
+    # True weekly block-bootstrap for 95% confidence interval on expectancy (preserves cross-asset time clustering)
     df_t = pd.DataFrame(all_trades) if all_trades else pd.DataFrame()
     bootstrap_lower = 0.0
     if len(df_t) >= 10:
         rng = np.random.default_rng(42)
         boot_means = []
-        pnls = df_t['pnl_pct'].values
-        for _ in range(1000):
-            sample = rng.choice(pnls, size=len(pnls), replace=True)
-            boot_means.append(float(sample.mean()))
-        bootstrap_lower = float(np.percentile(boot_means, 2.5))
+        if 'entry_time' in df_t.columns:
+            ts_series = pd.to_datetime(df_t['entry_time'], utc=True, errors='coerce')
+            iso = ts_series.dt.isocalendar()
+            week_keys = (iso['year'].astype(str) + '-W' + iso['week'].astype(str)).values
+            blocks = [grp['pnl_pct'].values for _, grp in df_t.groupby(week_keys)]
+        else:
+            blocks = [np.array([v]) for v in df_t['pnl_pct'].values]
+        n_blocks = len(blocks)
+        if n_blocks >= 2:
+            for _ in range(1000):
+                chosen_idx = rng.integers(0, n_blocks, size=n_blocks)
+                sample = np.concatenate([blocks[k] for k in chosen_idx])
+                boot_means.append(float(sample.mean()))
+            bootstrap_lower = float(np.percentile(boot_means, 2.5))
+        else:
+            pnls = df_t['pnl_pct'].values
+            for _ in range(1000):
+                sample = rng.choice(pnls, size=len(pnls), replace=True)
+                boot_means.append(float(sample.mean()))
+            bootstrap_lower = float(np.percentile(boot_means, 2.5))
 
     # ── Matched random-entry baseline (same exits, fees, slippage) ────
     n_actual_signals = sum(

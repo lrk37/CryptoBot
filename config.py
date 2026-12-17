@@ -66,11 +66,15 @@ FUTURES_BTC_REGIME_EMA_PERIOD = int(os.getenv('FUTURES_BTC_REGIME_EMA_PERIOD', '
 ENABLE_CONVICTION_SIZING = os.getenv('ENABLE_CONVICTION_SIZING', 'True').lower() in ('true', '1', 't')
 FUTURES_APLUS_LEVERAGE = max(1, min(int(os.getenv('FUTURES_APLUS_LEVERAGE', '5')), 7))
 FUTURES_SHORT_MIN_VOLUME_USDT = float(os.getenv('FUTURES_SHORT_MIN_VOLUME_USDT', '50000000'))
-FUTURES_SHORT_MAX_STOP_LOSS_PCT = float(os.getenv('FUTURES_SHORT_MAX_STOP_LOSS_PCT', '3.5'))
-FUTURES_SHORT_ATR_SL_MULTIPLIER = float(os.getenv('FUTURES_SHORT_ATR_SL_MULTIPLIER', '3.5'))
-FUTURES_SHORT_ATR_TP_MULTIPLIER = float(os.getenv('FUTURES_SHORT_ATR_TP_MULTIPLIER', '2.4'))
-FUTURES_SHORT_MIN_TP_PCT = float(os.getenv('FUTURES_SHORT_MIN_TP_PCT', '2.2'))
+FUTURES_SHORT_MAX_STOP_LOSS_PCT = float(os.getenv('FUTURES_SHORT_MAX_STOP_LOSS_PCT', '4.5'))
+FUTURES_SHORT_ATR_SL_MULTIPLIER = float(os.getenv('FUTURES_SHORT_ATR_SL_MULTIPLIER', '4.2'))
+FUTURES_SHORT_ATR_TP_MULTIPLIER = float(os.getenv('FUTURES_SHORT_ATR_TP_MULTIPLIER', '2.8'))
+FUTURES_SHORT_MIN_TP_PCT = float(os.getenv('FUTURES_SHORT_MIN_TP_PCT', '2.4'))
 FUTURES_SHORT_MAX_24H_PUMP_PCT = float(os.getenv('FUTURES_SHORT_MAX_24H_PUMP_PCT', '14.0'))
+# 2Y 13-major decomposition proved 1h Capitulation LONG (PF 0.39) & Climax SHORT (PF 0.95) are net-negative on Futures;
+# disable both on Futures by default so capital focuses strictly on the 3 proven engines (4h CTA LONG/SHORT + 1h FS LONG).
+FUTURES_ENABLE_CAPITULATION_LONG = os.getenv('FUTURES_ENABLE_CAPITULATION_LONG', 'False').lower() in ('true', '1', 't')
+FUTURES_ENABLE_CLIMAX_SHORT = os.getenv('FUTURES_ENABLE_CLIMAX_SHORT', 'False').lower() in ('true', '1', 't')
 
 # --- 1c. 4h Multi-Speed CTA Trend Rider Engine (Spot Bull Breakouts + Futures Bull/Bear Trends) ---
 ENABLE_CTA_TREND_ENGINE = os.getenv('ENABLE_CTA_TREND_ENGINE', 'True').lower() in ('true', '1', 't')
@@ -81,9 +85,9 @@ CTA_MIN_FORECAST = float(os.getenv('CTA_MIN_FORECAST', '0.85'))
 CTA_MIN_ATR_PCT = float(os.getenv('CTA_MIN_ATR_PCT', '1.15'))  # Skip sleepy low-ATR 4h charts (<1.15% ATR/price)
 CTA_MAX_STOP_LOSS_PCT = float(os.getenv('CTA_MAX_STOP_LOSS_PCT', '12.0'))
 CTA_MAX_TP_PCT = float(os.getenv('CTA_MAX_TP_PCT', '35.0'))
-CTA_RISK_PER_TRADE_PCT = float(os.getenv('CTA_RISK_PER_TRADE_PCT', '3.5'))
-CTA_APLUS_RISK_PCT = float(os.getenv('CTA_APLUS_RISK_PCT', '4.8'))
-SCANNER_APLUS_RISK_PCT = float(os.getenv('SCANNER_APLUS_RISK_PCT', '4.2'))
+CTA_RISK_PER_TRADE_PCT = float(os.getenv('CTA_RISK_PER_TRADE_PCT', '2.5'))
+CTA_APLUS_RISK_PCT = float(os.getenv('CTA_APLUS_RISK_PCT', '3.5'))
+SCANNER_APLUS_RISK_PCT = float(os.getenv('SCANNER_APLUS_RISK_PCT', '2.5'))
 CTA_BREAK_EVEN_TRIGGER_PCT = float(os.getenv('CTA_BREAK_EVEN_TRIGGER_PCT', '3.2'))
 CTA_MIN_BREAK_EVEN_PCT = float(os.getenv('CTA_MIN_BREAK_EVEN_PCT', '2.0'))
 CTA_ADAPTIVE_BE_ATR_MULT = float(os.getenv('CTA_ADAPTIVE_BE_ATR_MULT', '1.8'))  # ATR-adaptive BE: min(3.2%, max(2.0%, 1.8x 4h ATR%))
@@ -105,15 +109,20 @@ CTA_FUTURES_MAJORS = [
     'NEARUSDT', 'ATOMUSDT', 'APTUSDT', 'SUIUSDT', 'ARBUSDT',
 ]
 
-# --- 1d. Hybrid v5C: Crash-Safe Funding-Squeeze Contrarian (Futures Only, 1h Closed Bars) ---
-# Validated 2Y (+153.8% vs +120.4% baseline, MaxDD lowered 30.0% -> 26.0%, 60.6% WR, 0 liquidations)
+# --- 1d. Hybrid v5C: Crash-Safe Funding-Squeeze Contrarian (Futures Only, 1h Closed Bars, Tier-1 Majors) ---
+# 2Y decomposition: 1h FS LONG on majors delivered 73.9% WR, PF 1.45 (46 trades); 1h FS SHORT had 0 trades on majors -> disabled!
 ENABLE_FUNDING_SQUEEZE_ENGINE = os.getenv('ENABLE_FUNDING_SQUEEZE_ENGINE', 'True').lower() in ('true', '1', 't')
+FUNDING_SQUEEZE_MAJORS_ONLY = os.getenv('FUNDING_SQUEEZE_MAJORS_ONLY', 'True').lower() in ('true', '1', 't')
+FUNDING_SQUEEZE_ENABLE_SHORT = os.getenv('FUNDING_SQUEEZE_ENABLE_SHORT', 'False').lower() in ('true', '1', 't')
+FUNDING_SQUEEZE_APLUS_ENABLED = os.getenv('FUNDING_SQUEEZE_APLUS_ENABLED', 'False').lower() in ('true', '1', 't')
 FUNDING_SQUEEZE_LONG_MAX_PCT = float(os.getenv('FUNDING_SQUEEZE_LONG_MAX_PCT', '-0.030'))   # <= -0.030% / 8h equiv
 FUNDING_SQUEEZE_SHORT_MIN_PCT = float(os.getenv('FUNDING_SQUEEZE_SHORT_MIN_PCT', '0.035'))  # >= +0.035% / 8h equiv
 FUNDING_SQUEEZE_LONG_MAX_RSI = float(os.getenv('FUNDING_SQUEEZE_LONG_MAX_RSI', '32.0'))
 FUNDING_SQUEEZE_SHORT_MIN_RSI = float(os.getenv('FUNDING_SQUEEZE_SHORT_MIN_RSI', '70.0'))
 FUNDING_SQUEEZE_CRASH_GUARD_PCT = float(os.getenv('FUNDING_SQUEEZE_CRASH_GUARD_PCT', '22.0'))
 FUNDING_SQUEEZE_MIN_VOLUME_USDT = float(os.getenv('FUNDING_SQUEEZE_MIN_VOLUME_USDT', '50000000'))
+FUNDING_SQUEEZE_MAX_ATR_PCT = float(os.getenv('FUNDING_SQUEEZE_MAX_ATR_PCT', '2.5'))
+MIN_SL_ATR_RATIO = float(os.getenv('MIN_SL_ATR_RATIO', '1.8'))  # Never enter non-CTA if clamped SL < 1.8x ATR!
 
 # --- 2. Strategy & Dual-Timeframe Scanner Settings ---
 ENABLE_SCANNER = True
@@ -156,7 +165,8 @@ SCANNER_TRADE_PCT = float(os.getenv('SCANNER_TRADE_PCT', '99'))
 MAX_TRADE_USDT = float(os.getenv('MAX_TRADE_USDT', '20'))  # Set 0 in .env to scale dynamically with USDT balance
 MIN_NOTIONAL_USDT = float(os.getenv('MIN_NOTIONAL_USDT', '11'))
 USE_RISK_BASED_SIZING = os.getenv('USE_RISK_BASED_SIZING', 'True' if IS_FUTURES else 'False').lower() in ('true', '1', 't')
-MAX_RISK_PER_TRADE_PCT = float(os.getenv('MAX_RISK_PER_TRADE_PCT', '3.0' if IS_FUTURES else '2.5'))
+MAX_RISK_PER_TRADE_PCT = float(os.getenv('MAX_RISK_PER_TRADE_PCT', '2.0' if IS_FUTURES else '2.5'))
+RISK_SIZING_COST_BUFFER_PCT = float(os.getenv('RISK_SIZING_COST_BUFFER_PCT', '0.40' if IS_FUTURES else '0.30'))
 USE_QUOTE_ORDER_QTY = True
 USE_LIMIT_MAKER_ENTRY = os.getenv('USE_LIMIT_MAKER_ENTRY', 'True').lower() in ('true', '1', 't')
 LIMIT_MAKER_WAIT_SEC = float(os.getenv('LIMIT_MAKER_WAIT_SEC', '6.0'))
@@ -172,18 +182,18 @@ MIN_BNB_FEE_RESERVE_USDT = float(os.getenv('MIN_BNB_FEE_RESERVE_USDT', '1.0'))
 MIN_SL_PCT = 1.5
 MIN_TP_PCT = 2.0
 SCANNER_USE_ATR_STOPS = True
-SCANNER_ATR_SL_MULTIPLIER = 4.8
-SCANNER_ATR_TP_MULTIPLIER = 2.2
+SCANNER_ATR_SL_MULTIPLIER = 4.2 if IS_FUTURES else 4.8
+SCANNER_ATR_TP_MULTIPLIER = 2.8 if IS_FUTURES else 2.2
 SCANNER_STOP_LOSS_PCT = 4.5
-SCANNER_MAX_STOP_LOSS_PCT = 4.8
-SCANNER_TAKE_PROFIT_PCT = 2.2
+SCANNER_MAX_STOP_LOSS_PCT = 4.5 if IS_FUTURES else 4.8
+SCANNER_TAKE_PROFIT_PCT = 2.6 if IS_FUTURES else 2.2
 SCANNER_TRAILING_STOP = True
-SCANNER_TRAILING_OFFSET = 0.7
-MIN_TRAILING_PROFIT_PCT = 1.6    # +0.2% RT fees => Trailing & Break-Even arm together at +1.8%
+SCANNER_TRAILING_OFFSET = 1.0 if IS_FUTURES else 0.7
+MIN_TRAILING_PROFIT_PCT = 1.9 if IS_FUTURES else 1.6    # +0.10% Fut / +0.20% Spot fees => arms at +2.0% Fut / +1.8% Spot
 ENABLE_BREAK_EVEN_STOP = True
-BREAK_EVEN_TRIGGER_PCT = 1.8
+BREAK_EVEN_TRIGGER_PCT = 2.0 if IS_FUTURES else 1.8
 BREAK_EVEN_SLIPPAGE_BUFFER_PCT = 0.10
-MAX_SCANNER_HOLD_HOURS = 8
+MAX_SCANNER_HOLD_HOURS = 12 if IS_FUTURES else 8
 
 # --- 6. Technical Indicator & Safety Filter Thresholds ---
 EMA_SLOW = 21
@@ -221,11 +231,11 @@ SNIPE_BLACKLIST = [
 
 # --- 7. Portfolio Risk & Circuit Breaker Limits ---
 MAX_DAILY_LOSS = float(os.getenv('MAX_DAILY_LOSS', '6'))
-MAX_TOTAL_DRAWDOWN_PCT = float(os.getenv('MAX_TOTAL_DRAWDOWN_PCT', '12.0'))  # Multi-day kill-switch: halt if equity drops 12% below peak balance
-MAX_TOTAL_OPEN_RISK_PCT = float(os.getenv('MAX_TOTAL_OPEN_RISK_PCT', '6.0'))   # Aggregate stop-loss risk cap across all open slots (<= MAX_DAILY_LOSS)
+MAX_TOTAL_DRAWDOWN_PCT = float(os.getenv('MAX_TOTAL_DRAWDOWN_PCT', '22.0' if IS_FUTURES else '12.0'))  # Aligned above 19.5% 2Y Futures MaxDD (12% on 1x Spot)
+MAX_TOTAL_OPEN_RISK_PCT = float(os.getenv('MAX_TOTAL_OPEN_RISK_PCT', '5.0' if IS_FUTURES else '6.0'))   # Aggregate stop-loss risk cap across all open slots (<= MAX_DAILY_LOSS)
 MAX_OPEN_TRADES = int(os.getenv('MAX_OPEN_TRADES', '1'))
 MAX_CONSECUTIVE_LOSSES = 2
-CONSECUTIVE_LOSS_COOLDOWN_SEC = 1800
+CONSECUTIVE_LOSS_COOLDOWN_SEC = int(os.getenv('CONSECUTIVE_LOSS_COOLDOWN_SEC', '14400' if IS_FUTURES else '1800'))
 COOLDOWN_AFTER_SL_SEC = 43200
 SYMBOL_COOLDOWN_SEC = 3600
 POLL_INTERVAL = 30

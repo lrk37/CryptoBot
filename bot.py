@@ -191,16 +191,8 @@ class ScannerEngine:
                 time.sleep(1)
 
     def _scan_tick(self):
-        if self.risk_mgr.is_loss_halted():
-            halt_until = getattr(self.risk_mgr, '_loss_halt_until', 0)
-            self._alert_throttled(
-                f"loss_halt:{int(halt_until)}",
-                f"⏸️ Consecutive loss halt active ({getattr(self.risk_mgr, 'consecutive_losses', 0)} consecutive losses); scanning paused.",
-                min_interval=3600.0,
-            )
-            return
-
-        # F-07: Use portfolio value (including open positions) for circuit breaker
+        # F-07: Always evaluate portfolio value, daily heartbeat, and circuit breaker BEFORE loss-halt return
+        # so daily heartbeats & drawdown checks never get skipped during a consecutive-loss cooldown.
         pos_symbols = self.risk_mgr.all_position_symbols()
         pos_qty = {}
         pos_fallback_prices = {}
@@ -226,7 +218,20 @@ class ScannerEngine:
                 self._breaker_alerted_date = today_str
                 if hasattr(self.notifier, 'alert'):
                     halt_rsn = getattr(self.risk_mgr, 'last_halt_reason', '') or 'Daily loss limit reached'
-                    self.notifier.alert(f"🛑 Circuit breaker tripped! {halt_rsn}. Trading halted.")
+                    hint = (
+                        " (Review logs & run: python bot.py --reset-breaker to resume)"
+                        if "peak equity drawdown" in halt_rsn.lower() else ""
+                    )
+                    self.notifier.alert(f"🛑 Circuit breaker tripped! {halt_rsn}. Trading halted.{hint}")
+            return
+
+        if self.risk_mgr.is_loss_halted():
+            halt_until = getattr(self.risk_mgr, '_loss_halt_until', 0)
+            self._alert_throttled(
+                f"loss_halt:{int(halt_until)}",
+                f"⏸️ Consecutive loss halt active ({getattr(self.risk_mgr, 'consecutive_losses', 0)} consecutive losses); scanning paused.",
+                min_interval=3600.0,
+            )
             return
 
         self._reconcile_pending_buys()
@@ -237,9 +242,9 @@ class ScannerEngine:
 
         btc_status = self.scanner.check_btc_regime()
 
-        # F-11: Copy active_symbols under lock for safe iteration
+        # F-11: Copy active_symbols + pending_buys under lock so unresolved entries are never rescanned
         with self._state_lock:
-            active_copy = list(self._active_symbols)
+            active_copy = list(self._active_symbols | set(self._pending_buys.keys()))
         try:
             results = self.scanner.scan_market(active_symbols=active_copy, btc_regime=btc_status)
         except TypeError:
@@ -631,10 +636,25 @@ class ScannerEngine:
         if target_pos:
             used_lev = int(meta.get('leverage') or getattr(cfg, 'FUTURES_LEVERAGE', 2) or 2)
             side_label = f"{side} {used_lev}x" if self._is_futures() else "BUY"
-            self.notifier.trade_opened(
-                symbol, side_label, fill_price, exec_qty, target_pos.stop_loss, target_pos.take_profit,
-                timeframe=tf, max_hold_hours=max_hold_h, open_time=target_pos.open_time
+            eng_lbl = (
+                "4h CTA Trend" if cand_type == 'cta_trend'
+                else ("1h Funding-Squeeze" if cand_type == 'funding_squeeze' else "Sniper")
             )
+            if meta.get('is_aplus'):
+                eng_lbl += " [A+]"
+            atr_val_m = float(meta.get('atr') or 0.0)
+            atr_pct_m = (atr_val_m / fill_price * 100.0) if (atr_val_m > 0 and fill_price > 0) else None
+            try:
+                self.notifier.trade_opened(
+                    symbol, side_label, fill_price, exec_qty, target_pos.stop_loss, target_pos.take_profit,
+                    timeframe=tf, max_hold_hours=max_hold_h, open_time=target_pos.open_time,
+                    engine=eng_lbl, score=float(meta.get('score') or 0.0), atr_pct=atr_pct_m,
+                )
+            except TypeError:
+                self.notifier.trade_opened(
+                    symbol, side_label, fill_price, exec_qty, target_pos.stop_loss, target_pos.take_profit,
+                    timeframe=tf, max_hold_hours=max_hold_h, open_time=target_pos.open_time,
+                )
 
             # Submit native exchange-side OCO / Futures protective bracket
             if getattr(cfg, 'USE_EXCHANGE_OCO', True):
@@ -787,8 +807,18 @@ class ScannerEngine:
         if hasattr(self.exchange, 'get_portfolio_value') and (self.risk_mgr.open_count() > 0 or is_fut):
             try:
                 pos_syms = self.risk_mgr.all_position_symbols()
-                pos_qty = {s: self.risk_mgr.get_position(s).quantity for s in pos_syms if self.risk_mgr.get_position(s)}
-                pv = float(self.exchange.get_portfolio_value(symbols=pos_syms, quantities=pos_qty) or 0.0)
+                pos_qty = {}
+                pos_fb = {}
+                for s in pos_syms:
+                    p_obj = self.risk_mgr.get_position(s)
+                    if p_obj:
+                        pos_qty[s] = p_obj.quantity
+                        if p_obj.entry_price > 0:
+                            pos_fb[s] = p_obj.entry_price
+                try:
+                    pv = float(self.exchange.get_portfolio_value(symbols=pos_syms, quantities=pos_qty, fallback_prices=pos_fb) or 0.0)
+                except TypeError:
+                    pv = float(self.exchange.get_portfolio_value(symbols=pos_syms, quantities=pos_qty) or 0.0)
                 if pv > 0:
                     total_equity = pv
             except Exception:
@@ -820,24 +850,25 @@ class ScannerEngine:
             setup_kind = str(getattr(res, 'candidate_type', 'scanner') or 'scanner')
             rk_kind = 'cta_trend' if setup_kind == 'cta_trend' else 'scanner'
             sl_px, _, _, _ = compute_stops(cfg, rk_kind, price, float(getattr(res, 'atr', 0.0) or 0.0), side=side)
-            sl_dist_pct = (abs(price - sl_px) / price) * 100.0 * lev if price > 0 else 0.0
+            cost_buf_pct = float(getattr(cfg, 'RISK_SIZING_COST_BUFFER_PCT', 0.40 if is_fut else 0.30) or 0.0)
+            sl_dist_pct = (((abs(price - sl_px) / price) * 100.0) + cost_buf_pct) * lev if price > 0 else 0.0
             if rk_kind == 'cta_trend':
                 if is_fut and is_aplus:
-                    risk_pct = float(getattr(cfg, 'CTA_APLUS_RISK_PCT', 4.8) or 4.8)
+                    risk_pct = float(getattr(cfg, 'CTA_APLUS_RISK_PCT', 3.5) or 3.5)
                 else:
-                    risk_pct = float(getattr(cfg, 'CTA_RISK_PER_TRADE_PCT', 3.5) or 3.5)
+                    risk_pct = float(getattr(cfg, 'CTA_RISK_PER_TRADE_PCT', 2.5) or 2.5)
             else:
                 if is_fut and is_aplus:
-                    risk_pct = float(getattr(cfg, 'SCANNER_APLUS_RISK_PCT', 4.2) or 4.2)
+                    risk_pct = float(getattr(cfg, 'SCANNER_APLUS_RISK_PCT', 2.5) or 2.5)
                 else:
-                    risk_pct = float(getattr(cfg, 'MAX_RISK_PER_TRADE_PCT', 2.5) or 2.5)
+                    risk_pct = float(getattr(cfg, 'MAX_RISK_PER_TRADE_PCT', 2.0) or 2.0)
             if sl_dist_pct > 0 and risk_pct > 0:
                 equity_ref = total_equity if max_usdt <= 0 else usdt_amount
                 risk_budget_usdt = equity_ref * (risk_pct / 100.0)
-                max_tot_risk_pct = float(getattr(cfg, 'MAX_TOTAL_OPEN_RISK_PCT', 6.0) or 0.0)
+                max_tot_risk_pct = float(getattr(cfg, 'MAX_TOTAL_OPEN_RISK_PCT', 5.0) or 0.0)
                 open_risk_usdt = self._compute_open_stop_risk_usdt()
                 active_slot_cnt = self.risk_mgr.open_count() + self._pending_buy_count()
-                if max_tot_risk_pct > 0 and total_equity > 0 and active_slot_cnt > 0:
+                if max_tot_risk_pct > 0 and total_equity > 0:
                     max_tot_risk_usdt = total_equity * (max_tot_risk_pct / 100.0)
                     rem_risk_usdt = max_tot_risk_usdt - open_risk_usdt
                     if rem_risk_usdt <= 0.05:
@@ -848,12 +879,20 @@ class ScannerEngine:
                         return False
                     risk_budget_usdt = min(risk_budget_usdt, rem_risk_usdt)
                 risk_sized_usdt = risk_budget_usdt / (sl_dist_pct / 100.0)
-                if max_tot_risk_pct > 0 and active_slot_cnt > 0 and risk_sized_usdt < min_margin:
-                    log.info(
-                        f"[RISK CAP] Skipping {symbol}: remaining risk budget fits ${risk_sized_usdt:.2f} margin "
-                        f"(< min margin ${min_margin:.2f}) while {self.risk_mgr.open_count()} slot(s) at risk"
-                    )
-                    return False
+                if risk_sized_usdt < min_margin:
+                    # Never silently inflate a high-minNotional pair (e.g. $100 BTCUSDT on $59 equity -> 17% risk!)
+                    # Allow small minNotional rounding only when actual risk stays within 1.25x target & <= portfolio cap.
+                    min_m_risk_usdt = min_margin * (sl_dist_pct / 100.0)
+                    max_allowed_bump = risk_budget_usdt * 1.25
+                    if max_tot_risk_pct > 0 and total_equity > 0:
+                        rem_cap = max(0.0, (total_equity * (max_tot_risk_pct / 100.0)) - open_risk_usdt)
+                        max_allowed_bump = min(max_allowed_bump, rem_cap)
+                    if active_slot_cnt > 0 or min_m_risk_usdt > max_allowed_bump:
+                        log.info(
+                            f"[RISK CAP] Skipping {symbol}: min-notional margin ${min_margin:.2f} carries "
+                            f"${min_m_risk_usdt:.2f} stop-risk (> budget ${risk_budget_usdt:.2f} / cap ${max_allowed_bump:.2f})"
+                        )
+                        return False
                 usdt_amount = max(min_margin, min(usdt_amount, risk_sized_usdt))
 
         if hasattr(self.exchange, 'is_affordable_entry_notional'):
@@ -899,6 +938,7 @@ class ScannerEngine:
             'timeframe': tf,
             'leverage': lev,
             'is_aplus': is_aplus,
+            'notional_usdt': round(usdt_amount * lev, 4),
             'scan_details': scan_details,
             'created_at': time.time(),
         }
@@ -1103,7 +1143,11 @@ class ScannerEngine:
         if hasattr(self.exchange, 'invalidate_balance_cache'):
             self.exchange.invalidate_balance_cache()
         dt_prev_oco = pos.details or {}
-        prev_part_pnl_oco = float(dt_prev_oco.get('partial_realized_pnl_usdt', 0.0) or 0.0)
+        prev_part_net_oco = dt_prev_oco.get('partial_realized_net_pnl_usdt')
+        prev_part_pnl_oco = float(
+            prev_part_net_oco if prev_part_net_oco is not None
+            else (dt_prev_oco.get('partial_realized_pnl_usdt', 0.0) or 0.0)
+        )
         prev_part_qty_oco = float(dt_prev_oco.get('partial_sold_qty', 0.0) or 0.0)
         funding_usdt = 0.0
         if self._is_futures() and hasattr(self.exchange, 'get_funding_fee_since'):
@@ -1111,6 +1155,8 @@ class ScannerEngine:
             if pos.details is not None:
                 pos.details['funding_usdt'] = funding_usdt
         fees_pct = float(getattr(cfg, 'ROUND_TRIP_FEE_PCT', 0.2) or 0.0)
+        if prev_part_net_oco is None and prev_part_qty_oco > 0:
+            prev_part_pnl_oco -= (2.0 * pos.entry_price * prev_part_qty_oco) * (fees_pct / 200.0)
         gross_pnl_usdt = ((pos.entry_price - exit_px) if is_short_pos else (exit_px - pos.entry_price)) * fill_qty
         est_fee_usdt = (pos.entry_price * fill_qty + exit_px * fill_qty) * (fees_pct / 200.0)
         slice_net_usdt = gross_pnl_usdt - est_fee_usdt
@@ -1279,8 +1325,9 @@ class ScannerEngine:
                 self._check_position_oco_status(symbol, pos)
 
     def _compute_open_stop_risk_usdt(self) -> float:
-        """Sum active stop-loss dollar risk across open positions (0.0 once a position's SL is at/past Break-Even)."""
+        """Sum active stop-loss dollar risk (+ fee/slippage cushion) across open positions & pending buys."""
         tot_risk = 0.0
+        cost_buf_dec = float(getattr(cfg, 'RISK_SIZING_COST_BUFFER_PCT', 0.40 if self._is_futures() else 0.30) or 0.0) / 100.0
         for s in self.risk_mgr.all_position_symbols():
             p = self.risk_mgr.get_position(s)
             if not p or p.entry_price <= 0 or p.quantity <= 0:
@@ -1288,11 +1335,25 @@ class ScannerEngine:
             if getattr(p, 'is_short', False):
                 if p.stop_loss <= p.entry_price:
                     continue
-                tot_risk += (p.stop_loss - p.entry_price) * p.quantity
+                tot_risk += (p.stop_loss - p.entry_price) * p.quantity + (p.entry_price * p.quantity * cost_buf_dec)
             else:
                 if p.stop_loss >= p.entry_price:
                     continue
-                tot_risk += (p.entry_price - p.stop_loss) * p.quantity
+                tot_risk += (p.entry_price - p.stop_loss) * p.quantity + (p.entry_price * p.quantity * cost_buf_dec)
+        # Also include conservative stop-risk estimate for any unresolved in-flight pending buys
+        with self._state_lock:
+            pending_items = list(self._pending_buys.items())
+        for sym_p, meta_p in pending_items:
+            if self.risk_mgr.has_position(sym_p) or not isinstance(meta_p, dict):
+                continue
+            p_not = float(meta_p.get('notional_usdt', 0.0) or 0.0)
+            p_px = float(meta_p.get('price', 0.0) or 0.0)
+            if p_not > 0 and p_px > 0:
+                from risk_manager import compute_stops
+                rk_k = 'cta_trend' if str(meta_p.get('candidate_type') or '') == 'cta_trend' else 'scanner'
+                p_side = str(meta_p.get('side') or 'LONG').upper()
+                p_sl, _, _, _ = compute_stops(cfg, rk_k, p_px, float(meta_p.get('atr', 0.0) or 0.0), side=p_side)
+                tot_risk += p_not * ((abs(p_px - p_sl) / p_px) + cost_buf_dec)
         return max(0.0, tot_risk)
 
     def _should_defer_exit_to_active_oco(self, symbol: str, pos, curr_price: float, action: str, prev_sl: float) -> bool:
@@ -1568,14 +1629,23 @@ class ScannerEngine:
                     )
                     self._close_position(symbol, pos, fresh_px, "STOP_LOSS")
                     return
-                # Brief wick flickered back inside: nudge stop 0.25% safely outside mark and restore exchange STOP_MARKET now
+                # Brief wick flickered back inside: nudge stop 0.25% outside mark ONLY if it does NOT widen SL past
+                # the existing stop / locked Break-Even floor; otherwise close immediately to preserve profit/risk limit!
                 if fresh_px > 0:
                     nudged_sl = (fresh_px * 1.0025) if is_short_pos else (fresh_px * 0.9975)
+                    would_widen = (nudged_sl > pos.stop_loss) if is_short_pos else (nudged_sl < pos.stop_loss)
+                    if would_widen:
+                        log.warning(
+                            f"[OCO SYNC -2021 GUARD] {symbol} ({pos_side}) nudged SL {nudged_sl:.6f} would widen "
+                            f"past protected SL {pos.stop_loss:.6f} (mark={fresh_px:.6f}) -> closing to protect stop floor!"
+                        )
+                        self._close_position(symbol, pos, fresh_px, "STOP_LOSS")
+                        return
                     oco = self._create_protective_order(symbol, oco_qty, pos.take_profit, nudged_sl, side=pos_side)
                     if oco and oco.get('orderListId') is not None:
                         pos.stop_loss = nudged_sl
                         self._record_or_rollback_oco(symbol, pos, oco, nudged_sl, tag="OCO SYNC -2021 NUDGE")
-                        log.info(f"[OCO SYNC] {symbol} recovered -2021 with nudged exchange SL {nudged_sl:.6f}")
+                        log.info(f"[OCO SYNC] {symbol} recovered -2021 with tighter exchange SL {nudged_sl:.6f}")
                         return
             if oco is None and getattr(self.exchange, 'last_oco_filter_rejected', False):
                 pos.details.pop('oco_order_list_id', None)
@@ -1591,6 +1661,12 @@ class ScannerEngine:
                 log.info(f"[OCO SYNC] {symbol} exchange OCO stop updated to {pos.stop_loss:.6f}")
             elif not oco or oco.get('orderListId') is None:
                 log.warning(f"[OCO SYNC] {symbol} OCO replacement returned None; will retry on next monitor tick")
+                if self._is_futures():
+                    self._alert_throttled(
+                        f"fut_sync_no_stop:{symbol}",
+                        f"🚨 CRITICAL: {symbol} replacement STOP_MARKET failed during OCO sync! "
+                        f"Client-side 30s monitor active & retrying every tick.",
+                    )
         except Exception as e:
             pos.details['oco_needs_sync'] = True
             self.risk_mgr.persist_positions()
@@ -1689,7 +1765,11 @@ class ScannerEngine:
 
         # Full fill (or dust remainder): compute net realized P&L (after estimated round-trip fees & Futures funding)
         dt_prev_sell = pos.details or {}
-        prev_part_pnl_sell = float(dt_prev_sell.get('partial_realized_pnl_usdt', 0.0) or 0.0)
+        prev_part_net_sell = dt_prev_sell.get('partial_realized_net_pnl_usdt')
+        prev_part_pnl_sell = float(
+            prev_part_net_sell if prev_part_net_sell is not None
+            else (dt_prev_sell.get('partial_realized_pnl_usdt', 0.0) or 0.0)
+        )
         prev_part_qty_sell = float(dt_prev_sell.get('partial_sold_qty', 0.0) or 0.0)
         funding_usdt = 0.0
         if self._is_futures() and hasattr(self.exchange, 'get_funding_fee_since'):
@@ -1697,6 +1777,8 @@ class ScannerEngine:
             if pos.details is not None:
                 pos.details['funding_usdt'] = funding_usdt
         fees_pct = float(getattr(cfg, 'ROUND_TRIP_FEE_PCT', 0.2) or 0.0)
+        if prev_part_net_sell is None and prev_part_qty_sell > 0:
+            prev_part_pnl_sell -= (2.0 * pos.entry_price * prev_part_qty_sell) * (fees_pct / 200.0)
         gross_pnl_usdt = ((pos.entry_price - exit_price) if is_short_pos else (exit_price - pos.entry_price)) * exec_qty
         est_fee_usdt = (pos.entry_price * exec_qty + exit_price * exec_qty) * (fees_pct / 200.0)
         slice_net_sell = gross_pnl_usdt - est_fee_usdt

@@ -96,6 +96,9 @@ def save_trade_chart(symbol: str, df: pd.DataFrame, entry_price: float, exit_pri
             fig.suptitle(f"{symbol} Trade Result: {pnl_pct:+.2f}% (${pnl_usdt:+.4f}) | Exit: {exit_reason}",
                          color=title_color, fontsize=14, fontweight='bold')
 
+            # Plot high-low candle wicks behind the close line so extreme spikes (e.g. +10% wicks) are always visible
+            if 'high' in df_ind.columns and 'low' in df_ind.columns:
+                ax1.vlines(df_ind.index, df_ind['low'], df_ind['high'], color='#8b949e', linewidth=1.0, alpha=0.55, label='H/L Wicks')
             # Panel 1: Price, EMAs, Lower BB, 20-bar High, SL, TP, Entry, Exit
             ax1.plot(df_ind.index, df_ind['close'], label='Price', color='white', linewidth=1.5)
             ax1.plot(df_ind.index, df_ind['ema9'], label='EMA9', color='#00FFFF', linewidth=1)

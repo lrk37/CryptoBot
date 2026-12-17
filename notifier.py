@@ -117,7 +117,8 @@ class TelegramNotifier:
         sign = f"+{self.tz_offset_hours}" if self.tz_offset_hours >= 0 else str(self.tz_offset_hours)
         return f"{dt.strftime('%Y-%m-%d %H:%M:%S')} (UTC{sign})"
 
-    def trade_opened(self, symbol, side, price, qty, sl, tp, timeframe: str = None, max_hold_hours: int = 8, open_time: float = None):
+    def trade_opened(self, symbol, side, price, qty, sl, tp, timeframe: str = None, max_hold_hours: int = 8, open_time: float = None,
+                     engine: str = None, score: float = None, atr_pct: float = None):
         # F-26: Use code spans for values (no escaping needed inside backticks).
         # Only escape text outside code spans.
         side_esc = _escape_md2(side)
@@ -136,10 +137,20 @@ class TelegramNotifier:
             if max_hold_hours <= 0
             else f"\u23f1 *Est\\. Hold:* `30m - 3h` \\(Max `{max_hold_hours}h`\\)"
         )
+        meta_parts = []
+        if engine:
+            meta_parts.append(f"`{engine}`")
+        if score is not None and float(score) > 0:
+            meta_parts.append(f"Score `{float(score):.0f}`")
+        if atr_pct is not None and float(atr_pct) > 0:
+            meta_parts.append(f"ATR `{float(atr_pct):.2f}%`")
+        meta_joined = " \\| ".join(meta_parts)
+        meta_line = f"\U0001f9e0 *Setup:* {meta_joined}\n" if meta_parts else ""
         msg = (
             f"\U0001f7e2 *{side_esc} SIGNAL EXECUTED* \U0001f7e2\n"
             f"`{div}`\n"
             f"\U0001fa99 *Pair:* `{symbol}`{tf_tag}\n"
+            f"{meta_line}"
             f"\U0001f4b5 *Size:* `${notional:.2f} USDT` \\(`{qty}`\\)\n"
             f"\U0001f3af *Entry:* `{self._fmt_px(price)}`\n"
             f"`{div}`\n"
@@ -153,7 +164,7 @@ class TelegramNotifier:
 
     def trade_closed(self, symbol, reason, entry, close, pnl, duration_sec: float = None, pnl_usdt: float = None,
                      open_time: float = None, close_time: float = None):
-        is_win = pnl >= 0
+        is_win = (pnl_usdt > 0) if pnl_usdt is not None else (pnl > 0)
         badge = "\U0001f3c6 *TRADE CLOSED — WIN* \u2705" if is_win else "\U0001f534 *TRADE CLOSED — LOSS* \U0001f6e1"
         rsn = _escape_md2(reason)
         pnl_str = f"`{pnl:+.2f}%` \\(`{pnl_usdt:+.2f} USDT`\\)" if pnl_usdt is not None else f"`{pnl:+.2f}%`"
@@ -202,7 +213,17 @@ class TelegramNotifier:
             env_tag = " [TESTNET]" if testnet else " [LIVE]"
             mode_str = f"Binance Spot (1x | LONG ONLY){env_tag}"
         cta_on = bool(getattr(c, 'ENABLE_CTA_TREND_ENGINE', True))
-        engines_str = "4h CTA Trend + 15m/1h Sniper" if cta_on else "15m/1h Capitulation Sniper"
+        fs_on = bool(is_fut and getattr(c, 'ENABLE_FUNDING_SQUEEZE_ENGINE', True))
+        cap_on = bool(getattr(c, 'FUTURES_ENABLE_CAPITULATION_LONG', False)) if is_fut else True
+        sh_on = bool(is_fut and getattr(c, 'FUTURES_ENABLE_CLIMAX_SHORT', False))
+        eng_parts = []
+        if cta_on:
+            eng_parts.append("4h CTA Trend")
+        if fs_on:
+            eng_parts.append("1h FS-Long")
+        if cap_on or sh_on:
+            eng_parts.append("15m/1h Sniper")
+        engines_str = " + ".join(eng_parts) if eng_parts else "15m/1h Capitulation Sniper"
         return mode_str, engines_str
 
     def startup_heartbeat(

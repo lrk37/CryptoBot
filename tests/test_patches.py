@@ -2359,7 +2359,7 @@ class TestHardeningRegressionSuite(InTempDir):
                 "fills": [{"price": "100.0", "qty": "1.0", "commission": "0.0", "commissionAsset": "BNB"}],
             }
         )
-        # Wide stop (ATR=2.0 on $100 -> 4.8*ATR = 9.6%, capped at 5.0% SL -> 2.5%/5.0% * $60 = $30.00)
+        # Wide stop (ATR=2.0 on $100 -> 4.8*ATR = 9.6%, capped at 5.0% SL + 0.30% cost buffer = 5.30% -> 2.5%/5.30% * $60 = $28.30)
         res_wide = ScanResult(
             symbol="WIDEUSDT", score=85.0, raw_score=85.0, pump_penalty=0.0, reason="Test",
             close_price=100.0, rsi=18.0, volume_ratio=2.5, pct_change_24h=-5.0, atr=2.0,
@@ -2367,7 +2367,7 @@ class TestHardeningRegressionSuite(InTempDir):
         )
         eng._execute_entry(res_wide)
         self.assertEqual(len(bought_amounts), 1)
-        self.assertAlmostEqual(bought_amounts[0][1], 30.0, places=2)
+        self.assertAlmostEqual(bought_amounts[0][1], 1.5 / 0.053, places=2)
 
     def test_telegram_card_design_and_dashboard_state(self):
         from notifier import TelegramNotifier
@@ -2976,9 +2976,18 @@ class TestHardeningRegressionSuite(InTempDir):
         if res_spot is not None:
             self.assertEqual(res_spot.side, "LONG")
 
-        # 2. Futures mode ('both') emits SHORT signal on $80M-volume major coin
+        # 2. Futures mode ('both'): Climax SHORT is safely OFF by default, and emits SHORT when explicitly enabled on $80M-volume major coin
+        sc_fut_def = MarketScanner(ex_mock, make_cfg(
+            TRADING_MARKET="futures", FUTURES_DIRECTION="both",
+            STRATEGY_MODE="capitulation", MIN_SCORE_TO_TRADE=75,
+            FUTURES_SHORT_MIN_VOLUME_USDT=50_000_000,
+        ))
+        sc_fut_def._last_tickers_24h = {"ADAUSDT": {"quoteVolume": "80000000", "priceChangePercent": "8.5"}}
+        self.assertIsNone(sc_fut_def._analyze_symbol("ADAUSDT"))
+
         sc_fut = MarketScanner(ex_mock, make_cfg(
             TRADING_MARKET="futures", FUTURES_DIRECTION="both",
+            FUTURES_ENABLE_CLIMAX_SHORT=True,
             STRATEGY_MODE="capitulation", MIN_SCORE_TO_TRADE=75,
             FUTURES_SHORT_MIN_VOLUME_USDT=50_000_000,
         ))
@@ -3566,7 +3575,8 @@ class TestHardeningRegressionSuite(InTempDir):
             "close": closes_lq, "volume": vols_lq,
         }, index=idx_lq)
         fund_1h = pd.Series(0.0002, index=pd.date_range("2026-10-01", periods=120, freq="1h", tz="UTC"))
-        with unittest.mock.patch("backtest.compute_stops", return_value=(70.0, 120.0, False, 0.0)):
+        with unittest.mock.patch("backtest.compute_stops", return_value=(70.0, 120.0, False, 0.0)), \
+             unittest.mock.patch.object(real_cfg, "FUTURES_ENABLE_CAPITULATION_LONG", True):
             bt_lq = StrategyBacktester(initial_capital=100.0, trade_size_usdt=50.0, market="futures", leverage=10.0, enable_cta_trend=False, use_risk_sizing=False)
             m_lq = bt_lq.run("SOLUSDT", df_lq, interval="1h", funding_series=fund_1h)
         self.assertGreaterEqual(m_lq.get("liquidations", 0), 1)
@@ -3736,9 +3746,16 @@ class TestHardeningRegressionSuite(InTempDir):
         }
         fc.futures_change_margin_type = lambda symbol, marginType: {"code": 200}
         fc.futures_change_leverage = lambda symbol, leverage: {"leverage": leverage}
+        setup_calls = []
+        orig_ensure = fconn_sl.ensure_symbol_setup
+        fconn_sl.ensure_symbol_setup = lambda sym, leverage=None: (setup_calls.append((sym, leverage)) or orig_ensure(sym, leverage=leverage))
         with unittest.mock.patch.object(audit_mod, "cfg", cfg), \
              unittest.mock.patch("exchange.create_connector", return_value=fconn_sl):
-            aud_live = audit_mod.run_audit(base_dir=self.tmp, check_live=True)
+            aud_ro = audit_mod.run_audit(base_dir=self.tmp, check_live=True)
+            self.assertEqual(setup_calls, [])  # Strictly read-only by default!
+            aud_live = audit_mod.run_audit(base_dir=self.tmp, check_live=True, test_write=True)
+        self.assertEqual(aud_ro["live"]["equity_usdt"], 66.17)
+        self.assertEqual(len(setup_calls), 1)
         self.assertEqual(aud_live["live"]["equity_usdt"], 66.17)
         self.assertTrue(any("Live write & margin setup verified" in p for p in aud_live["passes"]))
 
@@ -3987,7 +4004,7 @@ class TestHardeningRegressionSuite(InTempDir):
         ex_fs.get_candles = lambda s, interval="1h", limit=500: df_crash
         self.assertIsNone(sc_fs._analyze_funding_squeeze_1h("SOLUSDT", direction="both", btc_regime="BEARISH"))
 
-        # Long-Squeeze SHORT: blocked in BULLISH BTC, allowed in BEARISH BTC!
+        # Long-Squeeze SHORT: safely disabled by default; when enabled, blocked in BULLISH BTC and allowed in BEARISH BTC!
         df_sh = df_sqz.copy()
         up_px = np.linspace(100.0, 105.0, 60)
         df_sh["open"] = up_px; df_sh["high"] = up_px + 0.8; df_sh["low"] = up_px - 0.8; df_sh["close"] = up_px
@@ -3998,12 +4015,15 @@ class TestHardeningRegressionSuite(InTempDir):
         df_sh.iloc[-1, df_sh.columns.get_loc("high")] = 114.1
         ex_fs.get_funding_8h_equiv_cached = lambda s: 0.045
         ex_fs.get_candles = lambda s, interval="1h", limit=500: df_sh
+        self.assertIsNone(sc_fs._analyze_funding_squeeze_1h("SOLUSDT", direction="both", btc_regime="BEARISH"))
+        cfg.FUNDING_SQUEEZE_ENABLE_SHORT = True
         self.assertIsNone(sc_fs._analyze_funding_squeeze_1h("SOLUSDT", direction="both", btc_regime="BULLISH"))
         fs_short = sc_fs._analyze_funding_squeeze_1h("SOLUSDT", direction="both", btc_regime="BEARISH")
         self.assertIsNotNone(fs_short)
         self.assertEqual(fs_short.side, "SHORT")
         self.assertTrue(sc_fs._is_regime_allowed(fs_short, "BEARISH", is_futures=True))
         self.assertFalse(sc_fs._is_regime_allowed(fs_short, "BULLISH", is_futures=True))
+        cfg.FUNDING_SQUEEZE_ENABLE_SHORT = False
 
         # 7. -2021 Immediate-Trigger during _sync_oco_stop closes immediately when mark already breached SL!
         rm = RiskManager(cfg)
@@ -4050,9 +4070,10 @@ class TestHardeningRegressionSuite(InTempDir):
             get_candles=lambda *a, **k: None,
         )
         rm_dyn = RiskManager(cfg)
+        cfg.CTA_RISK_PER_TRADE_PCT = 3.5
         with unittest.mock.patch.object(bot_mod, "cfg", cfg):
             eng_dyn = bot_mod.ScannerEngine(ex_dyn, rm_dyn, FakeNotifier())
-            # Tight 12% CTA SL would size 3.5% risk -> $19.70 notional (< $20 ETH MIN_NOTIONAL); dynamic floor bumps to $21.00!
+            # Tight 12% CTA SL would size 3.5% risk -> $19.10 notional (< $20 ETH MIN_NOTIONAL); dynamic floor bumps to $21.00 within 1.25x risk tolerance!
             res_eth = ScanResult(
                 symbol="ETHUSDT", score=90.0, raw_score=90.0, pump_penalty=0.0, reason="CTA test",
                 close_price=2000.0, rsi=55.0, volume_ratio=1.8, pct_change_24h=3.0, atr=70.0,
@@ -4062,6 +4083,322 @@ class TestHardeningRegressionSuite(InTempDir):
             self.assertTrue(eng_dyn._execute_entry(res_eth))
         self.assertEqual(len(opened_notionals), 1)
         self.assertGreaterEqual(opened_notionals[0], 21.0)
+
+    def test_dec17_forensic_audit_all_fixes(self):
+        """End-to-end regression suite covering Priority 1, 2 & 3 forensic fixes (BUG-01..BUG-28)."""
+        import unittest.mock
+        import exchange as ex_mod
+        import bot as bot_mod
+        import audit as audit_mod
+        import dashboard as dash_mod
+        import experiment as exp_mod
+        from scanner import MarketScanner, ScanResult
+        from risk_manager import RiskManager
+        import scan_logger as sl_mod
+        from notifier import TelegramNotifier
+        from binance.exceptions import BinanceAPIException
+
+        class FakeResp:
+            def __init__(self, code, msg="err"):
+                self.status_code = 400
+                self.text = json.dumps({"code": code, "msg": msg})
+
+        cfg = make_cfg(
+            TRADING_MARKET="futures",
+            FUTURES_LEVERAGE=3,
+            FUTURES_APLUS_LEVERAGE=5,
+            FUTURES_DIRECTION="both",
+            USE_RISK_BASED_SIZING=True,
+            CTA_RISK_PER_TRADE_PCT=2.5,
+            CTA_APLUS_RISK_PCT=3.5,
+            MAX_RISK_PER_TRADE_PCT=2.0,
+            MAX_TOTAL_OPEN_RISK_PCT=5.0,
+            RISK_SIZING_COST_BUFFER_PCT=0.40,
+            ENABLE_CTA_TREND_ENGINE=True,
+            ENABLE_FUNDING_SQUEEZE_ENGINE=True,
+            FUNDING_SQUEEZE_MAJORS_ONLY=True,
+            FUNDING_SQUEEZE_ENABLE_SHORT=False,
+            FUNDING_SQUEEZE_APLUS_ENABLED=False,
+            FUNDING_SQUEEZE_MAX_ATR_PCT=2.5,
+            MIN_SL_ATR_RATIO=1.8,
+            FUTURES_ENABLE_CAPITULATION_LONG=False,
+            FUTURES_ENABLE_CLIMAX_SHORT=False,
+            MAX_TOTAL_DRAWDOWN_PCT=22.0,
+            CONSECUTIVE_LOSS_LIMIT=2,
+            CONSECUTIVE_LOSS_COOLDOWN_SEC=14400,
+        )
+
+        # BUG-01 & BUG-03: Non-major FIGHTUSDT & high-ATR (>2.5% / SL<1.8x ATR) blocked; 4h CTA outranks 1h FS; FS A+ disabled
+        idx_1h = pd.date_range("2026-12-01", periods=60, freq="1h", tz="UTC")
+        base_px = np.linspace(100.0, 96.0, 60)
+        df_calm = pd.DataFrame({
+            "open": base_px, "high": base_px + 0.8, "low": base_px - 0.8,
+            "close": base_px, "volume": np.full(60, 500.0), "quote_vol": base_px * 500.0,
+        }, index=idx_1h)
+        df_calm.iloc[-2, df_calm.columns.get_loc("close")] = 89.0
+        df_calm.iloc[-2, df_calm.columns.get_loc("low")] = 88.5
+        df_calm.iloc[-1, df_calm.columns.get_loc("close")] = 89.1
+        df_calm.iloc[-1, df_calm.columns.get_loc("high")] = 89.3
+        df_calm.iloc[-1, df_calm.columns.get_loc("low")] = 88.9
+
+        kline_calls = []
+        ex_sc = types.SimpleNamespace(
+            get_funding_8h_equiv_cached=lambda s: -0.070,
+            get_candles=lambda s, interval="1h", limit=500: (kline_calls.append((s, interval, limit)) or df_calm),
+            get_listing_age_days=lambda s, min_days=60: 200,
+            get_spread_pct=lambda s: 0.04,
+            get_orderbook_imbalance=lambda s, depth=10: 1.3,
+        )
+        sc = MarketScanner(ex_sc, cfg)
+        # Non-major FIGHTUSDT blocked by FUNDING_SQUEEZE_MAJORS_ONLY
+        self.assertIsNone(sc._analyze_funding_squeeze_1h("FIGHTUSDT", direction="both", btc_regime="BEARISH"))
+        # Tier-1 major SOLUSDT passes with score 82..87 and is_aplus=False (even at -0.070% funding!)
+        fs_sol = sc._analyze_funding_squeeze_1h("SOLUSDT", direction="both", btc_regime="BEARISH")
+        self.assertIsNotNone(fs_sol)
+        self.assertEqual(fs_sol.side, "LONG")
+        self.assertFalse(fs_sol.is_aplus)
+        self.assertGreaterEqual(fs_sol.score, 82.0)
+        self.assertLessEqual(fs_sol.score, 87.0)
+
+        # High-ATR coin (4.9% 1h ATR like FIGHTUSDT) hard-blocked by max ATR / SL>=1.8x ATR guard!
+        df_wild = df_calm.copy()
+        df_wild["high"] = df_wild["close"] + 3.0
+        df_wild["low"] = df_wild["close"] - 3.0
+        ex_sc.get_candles = lambda s, interval="1h", limit=500: df_wild
+        self.assertIsNone(sc._analyze_funding_squeeze_1h("SOLUSDT", direction="both", btc_regime="BEARISH"))
+
+        # BUG-19: Fail-closed listing age (age_days=None blocks entry!)
+        ex_sc.get_candles = lambda s, interval="1h", limit=500: df_calm
+        ex_sc.get_listing_age_days = lambda s, min_days=60: None
+        self.assertIsNone(sc._analyze_funding_squeeze_1h("SOLUSDT", direction="both", btc_regime="BEARISH"))
+
+        # BUG-20: Per-symbol 1h kline cache deduplicates fetches within a single _analyze_symbol call
+        kline_calls.clear()
+        ex_sc.get_candles = lambda s, interval="1h", limit=500: (kline_calls.append((s, interval, limit)) or df_calm)
+        ex_sc.get_listing_age_days = lambda s, min_days=60: 200
+        cfg_dedup = make_cfg(**{**vars(cfg), "FUTURES_ENABLE_CAPITULATION_LONG": True, "SCANNER_INTERVAL": "1h"})
+        sc_dd = MarketScanner(ex_sc, cfg_dedup)
+        sc_dd._is_1h_window_fresh = lambda: True
+        sc_dd._is_4h_window_fresh = lambda: False
+        sc_dd._analyze_symbol("SOLUSDT", btc_regime="BEARISH")
+        self.assertEqual(sum(1 for s, tf, _ in kline_calls if s == "SOLUSDT" and tf == "1h"), 1)
+
+        # BUG-02 & BUG-08: Slot-1 min_margin risk-inflation guard rejects $100 BTCUSDT on $58.85 equity (~21% risk!)
+        opened_btc = []
+        ex_btc = types.SimpleNamespace(
+            is_futures=True,
+            get_usdt_balance=lambda: 58.85,
+            get_portfolio_value=lambda **k: 58.85,
+            _get_min_notional=lambda s: 100.0 if s == "BTCUSDT" else 5.0,
+            is_affordable_entry_notional=lambda s, n, ref_price=0.0: n >= (100.0 if s == "BTCUSDT" else 5.0),
+            new_client_order_id=lambda s, side: "cb-btc-block",
+            open_futures_position=lambda s, **k: opened_btc.append((s, k)) or {"orderId": 1, "status": "FILLED"},
+            get_candles=lambda *a, **k: None,
+        )
+        rm_btc = RiskManager(cfg)
+        with unittest.mock.patch.object(bot_mod, "cfg", cfg):
+            eng_btc = bot_mod.ScannerEngine(ex_btc, rm_btc, FakeNotifier())
+            res_btc = ScanResult(
+                symbol="BTCUSDT", score=92.0, raw_score=92.0, pump_penalty=0.0, reason="CTA 4h LONG",
+                close_price=90000.0, rsi=60.0, volume_ratio=2.0, pct_change_24h=3.0, atr=2200.0,
+                breakout_atr_ratio=1.5, bid_ask_ratio=1.2, last_closed_time=int(time.time()),
+                candidate_type="cta_trend", timeframe="4h", side="LONG", is_aplus=False,
+            )
+            self.assertFalse(eng_btc._execute_entry(res_btc))
+        self.assertEqual(opened_btc, [])
+
+        # BUG-05: Realized-only _peak_balance does NOT ratchet on floating MTM spikes while a position is open
+        rm_pk = RiskManager(cfg)
+        rm_pk.check_circuit_breaker(66.24)
+        self.assertAlmostEqual(rm_pk._peak_balance, 66.24, places=2)
+        rm_pk.open_position("SOLUSDT", entry_price=100.0, quantity=0.5, kind="scanner", side="LONG")
+        rm_pk.check_circuit_breaker(75.00)  # Unrealized MTM spike while open -> peak must stay 66.24!
+        self.assertAlmostEqual(rm_pk._peak_balance, 66.24, places=2)
+        rm_pk.close_position("SOLUSDT", exit_price=104.0, exit_reason="TAKE_PROFIT")
+        rm_pk.check_circuit_breaker(68.20)  # Now flat -> peak updates to realized 68.20!
+        self.assertAlmostEqual(rm_pk._peak_balance, 68.20, places=2)
+
+        # BUG-21, BUG-22, BUG-23: Net partial PnL, MFE-based scanner BE, unified <=0 loss boundary & ATR-adaptive trail floor
+        rm_ex = RiskManager(cfg)
+        p_be = rm_ex.open_position("SOLUSDT", entry_price=100.0, quantity=1.0, kind="scanner", side="LONG", atr_value=2.0)
+        p_be.stop_loss = 95.5
+        p_be.take_profit = 108.0
+        # Price spikes to 102.3 (+2.3% MFE >= 2.0% BE trigger), then pulls back to 101.6 before BE check
+        p_be.highest_price = 102.3
+        self.assertEqual(rm_ex.evaluate(p_be, 101.6), "HOLD")
+        self.assertGreater(p_be.stop_loss, 100.0)  # BE armed from MFE even after pullback!
+        # ATR-adaptive trail floor: 2.0% ATR -> max(1.0%, 0.75*2.0%=1.5%) = 1.5% trail so +1.2% pullback from 103.0 does NOT prematurely chop
+        p_be.highest_price = 103.0
+        self.assertEqual(rm_ex.evaluate(p_be, 101.8), "HOLD")
+        # Net PnL <= 0 (exact $0.00 net after fees) counts as a LOSS consistently in RiskManager and TelegramNotifier
+        self.assertTrue(rm_ex.close_position("SOLUSDT", exit_price=100.0, exit_reason="TRAILING_STOP"))
+        rec_zero = rm_ex._trade_log[-1]
+        self.assertLessEqual(rec_zero["net_pnl_usdt"], 0.0)
+        self.assertEqual(rm_ex._consecutive_losses, 1)
+        tn = TelegramNotifier(make_cfg(ENABLE_TELEGRAM=True, TELEGRAM_TOKEN="T", TELEGRAM_CHAT_ID="C"))
+        closed_msgs = []
+        tn.send = lambda m, parse_mode=None: closed_msgs.append(m) or True
+        tn.trade_closed("SOLUSDT", "TRAILING_STOP", 100.0, 100.0, 0.0, pnl_usdt=0.0)
+        self.assertIn("LOSS", closed_msgs[-1])
+        tn.trade_opened("SOLUSDT", "LONG 3x", 100.0, 0.5, 95.5, 106.0, timeframe="4h", max_hold_hours=0, engine="4h CTA Trend", score=93.0, atr_pct=2.1)
+        self.assertIn("4h CTA Trend", closed_msgs[-1])
+        self.assertIn("ATR", closed_msgs[-1])
+
+        # BUG-04, BUG-06, BUG-11, BUG-18, BUG-19(onboardDate): FuturesConnector hardening
+        fc = FakeClient()
+        fc.futures_get_position_mode = lambda: {"dualSidePosition": False}
+        fc.futures_get_multi_assets_mode = lambda: {"multiAssetsMargin": False}
+        fc.futures_exchange_info = lambda: {
+            "symbols": [{
+                "symbol": "SOLUSDT", "quoteAsset": "USDT", "contractType": "PERPETUAL", "status": "TRADING",
+                "onboardDate": int((time.time() - 365 * 86400) * 1000),
+                "filters": [
+                    {"filterType": "LOT_SIZE", "stepSize": "0.1", "minQty": "0.1"},
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "5.0"},
+                ],
+            }]
+        }
+        fc.futures_change_margin_type = lambda **k: {"code": 200}
+        fc.futures_change_leverage = lambda **k: {"leverage": k.get("leverage", 3)}
+        fc.futures_order_book = lambda **k: {"bids": [["100.00", "10"]], "asks": [["100.02", "10"]]}
+        with unittest.mock.patch.object(ex_mod, "Client", return_value=fc):
+            fconn = ex_mod.create_connector(cfg)
+        # Zero-HTTP onboardDate listing age
+        self.assertGreaterEqual(fconn.get_listing_age_days("SOLUSDT"), 360)
+        # BUG-04: GTX -1001 ambiguous error reconciles first (returns FOUND order without duplicate market, or keeps unsent=False on UNKNOWN!)
+        cfg.USE_LIMIT_MAKER_ENTRY = True
+        fc.futures_create_order = lambda **k: (_ for _ in ()).throw(BinanceAPIException(FakeResp(-1001, "Internal error"), 400, FakeResp(-1001).text))
+        fc.futures_get_order = lambda **k: (_ for _ in ()).throw(ConnectionError("network timeout"))
+        res_amb = fconn.open_futures_position("SOLUSDT", side="LONG", notional_usdt=20.0, client_oid="cb-amb-1")
+        self.assertIsNone(res_amb)
+        self.assertFalse(fconn.last_order_confirmed_unsent)
+        fc.futures_get_order = lambda **k: {"orderId": 777, "status": "FILLED", "executedQty": "0.2", "avgPrice": "100.0"}
+        res_rec = fconn.open_futures_position("SOLUSDT", side="LONG", notional_usdt=20.0, client_oid="cb-amb-2")
+        self.assertIsNotNone(res_rec)
+        self.assertEqual(res_rec["orderId"], 777)
+
+        # BUG-06 & BUG-18: Algo idempotency (-4130 reuse) + actualOrderId="0" safety
+        seen_client_algo_ids = []
+        def _fapi_idem(method, path, signed=False, **kw):
+            data = kw.get("data") or {}
+            if method == "post" and path == "algoOrder":
+                seen_client_algo_ids.append(data.get("clientAlgoId"))
+                raise BinanceAPIException(FakeResp(-4130, "An open stop or take profit order with closePosition already exists"), 400, FakeResp(-4130).text)
+            if method == "get" and path == "openAlgoOrders":
+                return [{"algoId": 999111, "orderType": "STOP_MARKET", "algoStatus": "NEW", "triggerPrice": "95.0"}]
+            if method == "get" and path == "algoOrder":
+                return {"algoId": 999111, "algoStatus": "TRIGGERED", "actualOrderId": "0"}
+            return {}
+        fc._request_futures_api = _fapi_idem
+        reused = fconn._create_algo_conditional("SOLUSDT", "SELL", "STOP_MARKET", "95.00")
+        self.assertEqual(reused.get("algoId"), 999111)
+        self.assertEqual(len(seen_client_algo_ids), 1)
+        self.assertTrue(str(seen_client_algo_ids[0]).startswith("cb-"))
+        # actualOrderId="0" must NEVER call futures_get_order(orderId=0) or trap in UNKNOWN -> returns CANCELED so monitor re-arms!
+        bad_order_lookups = []
+        fc.futures_get_order = lambda **k: bad_order_lookups.append(k) or {}
+        st_zero = fconn.get_oco_fill("SOLUSDT", "ALGO:999111:NONE")
+        self.assertEqual(bad_order_lookups, [])
+        self.assertEqual(st_zero["status"], "CANCELED")
+
+        # BUG-09 & BUG-10: _sync_oco_stop NEVER widens SL past protected BE on -2021, and sends critical alert if stop replacement fails
+        nt_crit = FakeNotifier()
+        nt_crit.alerts = []
+        nt_crit.alert = lambda msg: nt_crit.alerts.append(msg)
+        closed_nudge = []
+        ex_sl_fail = types.SimpleNamespace(
+            is_futures=True,
+            last_oco_immediate_trigger=True,
+            last_oco_filter_rejected=False,
+            cancel_open_orders=lambda s: True,
+            get_open_orders_strict=lambda s: [],
+            get_asset_balance_fresh=lambda s, side="LONG": 1.0,
+            get_asset_total=lambda s, side="LONG": 1.0,
+            create_oco_sell=lambda *a, **k: None,
+            get_mark_price=lambda s: 100.28,  # Just above BE SL 100.20; 0.25% nudge (100.03) would widen below 100.20!
+            get_price=lambda s: 100.28,
+        )
+        rm_sl = RiskManager(cfg)
+        p_sl = rm_sl.open_position("SOLUSDT", entry_price=100.0, quantity=1.0, kind="scanner", side="LONG")
+        p_sl.stop_loss = 100.20  # Already Break-Even protected!
+        p_sl.take_profit = 106.0
+        p_sl.details["oco_needs_sync"] = True
+        with unittest.mock.patch.object(bot_mod, "cfg", cfg):
+            eng_sl = bot_mod.ScannerEngine(ex_sl_fail, rm_sl, nt_crit)
+            eng_sl._close_position = lambda sym, p, px, rsn: closed_nudge.append((sym, px, rsn))
+            eng_sl._sync_oco_stop("SOLUSDT", p_sl, curr_price=100.60)
+        self.assertEqual(closed_nudge, [("SOLUSDT", 100.28, "STOP_LOSS")])
+        # Non-2021 OCO failure -> critical Telegram alert sent!
+        ex_sl_fail.last_oco_immediate_trigger = False
+        ex_sl_fail.get_mark_price = lambda s: 102.0
+        p_sl.details["oco_needs_sync"] = True
+        with unittest.mock.patch.object(bot_mod, "cfg", cfg):
+            eng_sl = bot_mod.ScannerEngine(ex_sl_fail, rm_sl, nt_crit)
+            eng_sl._sync_oco_stop("SOLUSDT", p_sl, curr_price=102.0)
+        self.assertTrue(any("replacement STOP_MARKET failed" in a for a in nt_crit.alerts))
+
+        # BUG-15: scan_logger marks missed >5400s 1h bucket as 'EXPIRED' instead of contaminating forward returns
+        from pathlib import Path
+        sl_path = Path(self.tmp) / "scan_history.jsonl"
+        old_ts = time.time() - 72 * 3600  # 72h old candidate -> 1h, 4h, 24h windows all expired!
+        cand_old = ScanResult(
+            symbol="SOLUSDT", score=88.0, raw_score=88.0, pump_penalty=0.0, reason="Test",
+            close_price=100.0, rsi=25.0, volume_ratio=2.0, pct_change_24h=-5.0, atr=1.5,
+            breakout_atr_ratio=1.0, bid_ask_ratio=1.2, last_closed_time=int(old_ts),
+        )
+        with unittest.mock.patch.object(sl_mod, "SCAN_LOG_FILE", sl_path):
+            sl_mod.log_scan_candidates([cand_old])
+            rec = json.loads(sl_path.read_text(encoding="utf-8").strip())
+            rec["ts"] = old_ts
+            sl_path.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+            sl_mod.update_forward_returns(types.SimpleNamespace(get_price=lambda s: 125.0), price_map={"SOLUSDT": 125.0})
+            rec_after = json.loads(sl_path.read_text(encoding="utf-8").strip())
+        self.assertEqual(rec_after["price_1h"], "EXPIRED")
+        self.assertEqual(rec_after["price_4h"], "EXPIRED")
+        self.assertEqual(rec_after["price_24h"], "EXPIRED")
+        self.assertIsNone(rec_after["pnl_1h_pct"])
+        self.assertIsNone(rec_after["pnl_4h_pct"])
+        self.assertIsNone(rec_after["pnl_24h_pct"])
+
+        # BUG-24 & BUG-25: Heartbeat runs during consecutive-loss halt; _pending_buys passed to active_symbols
+        rm_h = RiskManager(cfg)
+        rm_h._consecutive_losses = 2
+        rm_h._loss_halt_until = time.time() + 3600
+        hb_called = []
+        ex_h = types.SimpleNamespace(
+            is_futures=True,
+            get_usdt_balance=lambda: 58.85,
+            get_portfolio_value=lambda **k: 58.85,
+        )
+        with unittest.mock.patch.object(bot_mod, "cfg", cfg):
+            eng_h = bot_mod.ScannerEngine(ex_h, rm_h, FakeNotifier())
+            eng_h._maybe_send_daily_heartbeat = lambda pv: hb_called.append(pv)
+            eng_h._scan_tick()
+        self.assertEqual(len(hb_called), 1)
+        self.assertAlmostEqual(hb_called[0], 58.85, places=2)
+
+        # BUG-28: Dashboard preserves Peak DD halt across UTC midnight + audit trade_id grouping + Gate 0 verified
+        loss_fn = getattr(cfg, "LOSS_STATE_FILE", "loss_state.json")
+        trade_fn = getattr(cfg, "TRADE_LOG_FILE", "trade_log.json")
+        with open(os.path.join(self.tmp, loss_fn), "w") as f:
+            json.dump({"today": "2020-01-01", "halted": True, "halt_reason": "Peak equity drawdown 23.0% >= 22.0%", "peak_bal": 100.0, "daily_start_bal": 80.0}, f)
+        with unittest.mock.patch.object(dash_mod, "cfg", cfg):
+            st_dash = dash_mod.collect_dashboard_state(self.tmp)
+        self.assertTrue(st_dash["account"]["halted"])
+        # BUG-23: audit.py groups partial fills by trade_id (1 trade with +$0.80 partial + -$0.20 runner = 1 WIN of +$0.60, not 1W-1L!)
+        with open(os.path.join(self.tmp, trade_fn), "w") as f:
+            json.dump([
+                {"trade_id": "t-1", "symbol": "SOLUSDT", "net_pnl_usdt": 0.80, "est_fees_usdt": 0.02},
+                {"trade_id": "t-1", "symbol": "SOLUSDT", "net_pnl_usdt": -0.20, "est_fees_usdt": 0.02},
+            ], f)
+        with unittest.mock.patch.object(audit_mod, "cfg", cfg):
+            aud_grp = audit_mod.run_audit(base_dir=self.tmp, check_live=False)
+        self.assertEqual(aud_grp["trade_stats"]["total"], 1)
+        self.assertEqual(aud_grp["trade_stats"]["wins"], 1)
+        self.assertEqual(aud_grp["trade_stats"]["losses"], 0)
+        self.assertAlmostEqual(aud_grp["trade_stats"]["net_pnl_usdt"], 0.60, places=2)
+        self.assertTrue(exp_mod.run_gate_0())
 
 
 if __name__ == "__main__":

@@ -201,6 +201,7 @@ class RiskManager:
         self._loss_halt_until = 0
         self._applied_loss_fill_ids: List[str] = []
         self._trade_log: List[dict] = []
+        self._cta_atr_cache: Dict[str, tuple] = {}
 
         self._load_trade_log()
         self._load_loss_state()
@@ -307,6 +308,8 @@ class RiskManager:
             pos_details = dict(details or {})
             if side_norm == 'SHORT':
                 pos_details['side'] = 'SHORT'
+            if atr_value and float(atr_value) > 0 and not pos_details.get('atr'):
+                pos_details['atr'] = float(atr_value)
             pos = Position(
                 symbol=symbol, entry_price=entry_price, quantity=quantity,
                 stop_loss=sl, take_profit=tp, trailing=trail, trailing_offset=trail_off,
@@ -359,18 +362,19 @@ class RiskManager:
             if exit_price > 0 and not already_logged and not already_in_applied:
                 if not already_in_loss_state:
                     dt_prev = pos.details or {}
-                    prev_part_pnl = float(dt_prev.get('partial_realized_pnl_usdt', 0.0) or 0.0)
+                    prev_part_net = dt_prev.get('partial_realized_net_pnl_usdt')
+                    prev_part_pnl = float(prev_part_net if prev_part_net is not None else (dt_prev.get('partial_realized_pnl_usdt', 0.0) or 0.0))
                     prev_part_qty = float(dt_prev.get('partial_sold_qty', 0.0) or 0.0)
                     funding_usdt = float(dt_prev.get('funding_usdt', 0.0) or 0.0)
-                    tot_qty = prev_part_qty + eff_qty
-                    tot_pnl_usdt = prev_part_pnl + closed_slice.pnl_usdt(exit_price) + funding_usdt
-                    if pos.entry_price > 0 and tot_qty > 0:
-                        pnl = (tot_pnl_usdt / (pos.entry_price * tot_qty)) * 100.0
-                    else:
-                        pnl = closed_slice.pnl_pct(exit_price)
-                    # F-20: Account for round-trip fees when determining if full trade is a net loss
-                    fees_pct = getattr(self.cfg, 'ROUND_TRIP_FEE_PCT', 0.2)
-                    is_loss = pnl < fees_pct
+                    fees_pct = float(getattr(self.cfg, 'ROUND_TRIP_FEE_PCT', 0.2) or 0.0)
+                    slice_fee_usdt = (pos.entry_price * eff_qty + exit_price * eff_qty) * (fees_pct / 200.0)
+                    slice_net_usdt = closed_slice.pnl_usdt(exit_price) - slice_fee_usdt
+                    if prev_part_net is None and prev_part_qty > 0:
+                        # Legacy partial record without pre-deducted fee: deduct estimated fee on prior partial slices
+                        prev_part_pnl -= (2.0 * pos.entry_price * prev_part_qty) * (fees_pct / 200.0)
+                    tot_net_pnl_usdt = prev_part_pnl + slice_net_usdt + funding_usdt
+                    # Unified win/loss boundary across RiskManager, get_expectancy_stats, audit.py, and notifier.py
+                    is_loss = tot_net_pnl_usdt <= 0.0
                     if is_loss:
                         self._consecutive_losses += 1
                         max_consec = getattr(self.cfg, 'MAX_CONSECUTIVE_LOSSES', 2)
@@ -482,9 +486,15 @@ class RiskManager:
             pos.quantity = max(round(pos.quantity - sold_qty, 8), 0.0)
             if pos.details is None:
                 pos.details = {}
+            slice_gross = sold_slice.pnl_usdt(exit_price)
+            fees_pct_p = float(getattr(self.cfg, 'ROUND_TRIP_FEE_PCT', 0.2) or 0.0)
+            slice_fee = (pos.entry_price * sold_qty + exit_price * sold_qty) * (fees_pct_p / 200.0)
             pos.details['partial_realized_pnl_usdt'] = float(
                 pos.details.get('partial_realized_pnl_usdt', 0.0) or 0.0
-            ) + sold_slice.pnl_usdt(exit_price)
+            ) + slice_gross
+            pos.details['partial_realized_net_pnl_usdt'] = float(
+                pos.details.get('partial_realized_net_pnl_usdt', 0.0) or 0.0
+            ) + (slice_gross - slice_fee)
             pos.details['partial_sold_qty'] = float(
                 pos.details.get('partial_sold_qty', 0.0) or 0.0
             ) + sold_qty
@@ -565,6 +575,9 @@ class RiskManager:
 
             if position.kind == "cta_trend":
                 pos_atr = float((position.details or {}).get('atr', 0.0) or 0.0)
+                pos_tf_cta = (position.details or {}).get('timeframe', getattr(self.cfg, 'CTA_TREND_INTERVAL', '4h'))
+                rolling_atr = self._latest_cta_4h_atr(position.symbol, interval=pos_tf_cta)
+                chand_atr = rolling_atr if (rolling_atr and rolling_atr > 0) else pos_atr
                 cta_be_max = float(getattr(self.cfg, 'CTA_BREAK_EVEN_TRIGGER_PCT', 3.2) or 0.0)
                 cta_be_mult = float(getattr(self.cfg, 'CTA_ADAPTIVE_BE_ATR_MULT', 1.8) or 0.0)
                 if cta_be_max > 0 and pos_atr > 0 and position.entry_price > 0 and cta_be_mult > 0:
@@ -592,21 +605,21 @@ class RiskManager:
                                 state_dirty = True
                                 log.info(f"[CTA BREAK-EVEN] {position.symbol} (LONG) locked profit floor at {min_be:.6f} (trig={cta_be_trig:.2f}%)")
                 chand_mult = float(getattr(self.cfg, 'CTA_CHANDELIER_ATR_MULT', 3.5) or 3.5)
-                if pos_atr > 0 and peak_or_curr >= 2.0:
+                if chand_atr > 0 and peak_or_curr >= 2.0:
                     if position.is_short:
-                        cand_sl = position.lowest_price + chand_mult * pos_atr
+                        cand_sl = position.lowest_price + chand_mult * chand_atr
                         if cand_sl < position.stop_loss * 0.9965:
                             position.stop_loss = cand_sl
                             state_dirty = True
                             log.info(f"[CTA CHANDELIER] {position.symbol} (SHORT) tightened SL to {cand_sl:.6f}")
                     else:
-                        cand_sl = position.highest_price - chand_mult * pos_atr
+                        cand_sl = position.highest_price - chand_mult * chand_atr
                         if cand_sl > position.stop_loss * 1.0035:
                             position.stop_loss = cand_sl
                             state_dirty = True
                             log.info(f"[CTA CHANDELIER] {position.symbol} (LONG) raised SL to {cand_sl:.6f}")
             elif getattr(self.cfg, 'ENABLE_BREAK_EVEN_STOP', True) and position.min_be_price == 0.0:
-                if position.pnl_pct(current_price) >= trig['be_trigger_pct']:
+                if max(position.pnl_pct(current_price), position.mfe_pct()) >= trig['be_trigger_pct']:
                     slip_buf_pct = float(getattr(self.cfg, 'BREAK_EVEN_SLIPPAGE_BUFFER_PCT', 0.10))
                     if position.is_short:
                         max_be = position.entry_price * (1 - ((fees_pct + slip_buf_pct) / 100.0))
@@ -639,6 +652,15 @@ class RiskManager:
             open_time = position.open_time
             symbol = position.symbol
             pos_tf = (position.details or {}).get('timeframe', getattr(self.cfg, 'SCANNER_INTERVAL', '15m'))
+            pos_atr_live = float((position.details or {}).get('atr', 0.0) or 0.0)
+            is_fut_mode = str(getattr(self.cfg, 'TRADING_MARKET', 'spot') or 'spot').lower() == 'futures'
+            # On Futures, adapt trailing offset upward for higher-ATR coins (0.75x ATR capped at 1.8%) so routine hourly
+            # noise doesn't chop winners before TP, while preserving exact configured offset on Spot or unit tests w/o ATR.
+            if is_fut_mode and pos_atr_live > 0 and entry_price > 0:
+                atr_pct_trail = (pos_atr_live / entry_price) * 100.0
+                eff_trailing_offset = max(trailing_offset, min(1.8, 0.75 * atr_pct_trail))
+            else:
+                eff_trailing_offset = trailing_offset
 
         if is_short:
             # SHORT 1. Take Profit (price dropped to or below TP)
@@ -653,7 +675,7 @@ class RiskManager:
             if trailing and lowest > 0:
                 rise_pct = ((current_price - lowest) / lowest) * 100.0
                 peak_profit_pct = ((entry_price - lowest) / entry_price) * 100.0 if entry_price > 0 else 0.0
-                if peak_profit_pct >= fee_adjusted_trigger and rise_pct >= trailing_offset:
+                if peak_profit_pct >= fee_adjusted_trigger and rise_pct >= eff_trailing_offset:
                     return "TRAILING_STOP"
 
             # SHORT 3b. Mean-reversion profit-take when price drops back to/below EMA21
@@ -708,7 +730,7 @@ class RiskManager:
             drop_pct = ((highest - current_price) / highest) * 100.0
             peak_profit_pct = ((highest - entry_price) / entry_price) * 100.0 if entry_price > 0 else 0.0
 
-            if peak_profit_pct >= fee_adjusted_trigger and drop_pct >= trailing_offset:
+            if peak_profit_pct >= fee_adjusted_trigger and drop_pct >= eff_trailing_offset:
                 return "TRAILING_STOP"
 
         # 3b. Mean-reversion profit-take when price reclaims EMA21 (time-decaying threshold: +1.2% early -> +0.55% after 45m/2h)
@@ -754,13 +776,37 @@ class RiskManager:
 
         return "HOLD"
 
+    def _latest_cta_4h_atr(self, symbol: str, interval: str = '4h') -> float:
+        """Return rolling closed 4h Wilder ATR(14) cached per 4h bar window (0.0 if unavailable)."""
+        if not self.exchange:
+            return 0.0
+        now_slot = int(time.time() // 14400)
+        cached = self._cta_atr_cache.get(symbol)
+        if cached and cached[0] == now_slot:
+            return cached[1]
+        try:
+            tf = interval or getattr(self.cfg, 'CTA_TREND_INTERVAL', '4h')
+            df = self.exchange.get_candles(symbol, interval=tf, limit=60)
+            if df is None or len(df) < 20:
+                return 0.0
+            closed = df.iloc[:-1]
+            c, h, l = closed['close'], closed['high'], closed['low']
+            tr = (h - l).combine((h - c.shift()).abs(), max).combine((l - c.shift()).abs(), max)
+            atr_val = float(tr.ewm(alpha=1 / 14, adjust=False).mean().iloc[-1])
+            if atr_val > 0 and not math.isnan(atr_val):
+                self._cta_atr_cache[symbol] = (now_slot, atr_val)
+                return atr_val
+        except Exception:
+            pass
+        return 0.0
+
     def _cta_trend_flipped(self, symbol: str, is_short: bool = False, interval: str = '4h') -> bool:
         """Return True if the closed 4h multi-speed EWMA forecast reversed against the CTA trend trade."""
         if not self.exchange:
             return False
         try:
             tf = interval or getattr(self.cfg, 'CTA_TREND_INTERVAL', '4h')
-            df = self.exchange.get_candles(symbol, interval=tf, limit=220)
+            df = self.exchange.get_candles(symbol, interval=tf, limit=500)
             if df is None or len(df) < 200:
                 return False
             closed = df.iloc[:-1]
@@ -892,7 +938,9 @@ class RiskManager:
 
             self._last_checked_balance = current_balance
 
-            if self._peak_balance is None or self._peak_balance <= 0 or current_balance > self._peak_balance:
+            # Ratchet peak high-water mark ONLY when flat (realized equity) or initializing so transient
+            # intra-trade floating MTM green spikes never permanently shrink our drawdown buffer.
+            if self._peak_balance is None or self._peak_balance <= 0 or (len(self._positions) == 0 and current_balance > self._peak_balance):
                 self._peak_balance = current_balance
                 state_dirty = True
 

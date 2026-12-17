@@ -81,9 +81,20 @@ def main():
             can_trade_fut = f_acct.get('canTrade', True)
             pm = client.futures_get_position_mode()
             dual_side = bool((pm or {}).get('dualSidePosition', False))
+            multi_asset = False
+            try:
+                ma = client.futures_get_multi_assets_mode()
+                multi_asset = bool((ma or {}).get('multiAssetsMargin', False))
+            except Exception:
+                multi_asset = False
+            mtype = str(getattr(cfg, 'FUTURES_MARGIN_TYPE', 'ISOLATED') or 'ISOLATED').upper()
             print("\n--- USD-M Futures Account Status ---")
             print(f"  Futures Trading      : {'YES' if can_trade_fut else 'NO [!] (Enable Futures in Binance API Management)'}")
-            print(f"  Position Mode        : {'HEDGE MODE [!] (Bot will switch to One-Way when flat)' if dual_side else 'ONE-WAY MODE (OK)'}")
+            print(f"  Position Mode        : {'HEDGE MODE [!] (Switch to One-Way Mode in Binance Futures settings before starting)' if dual_side else 'ONE-WAY MODE (OK)'}")
+            if mtype == 'ISOLATED' and multi_asset:
+                print("  Asset Margin Mode    : MULTI-ASSETS MODE [!] (Blocks ISOLATED margin -4168! Switch to Single-Asset Mode)")
+            else:
+                print(f"  Asset Margin Mode    : {'MULTI-ASSETS' if multi_asset else 'SINGLE-ASSET (OK)'}")
             print(f"  Total Wallet Balance : ${float(f_acct.get('totalWalletBalance', 0) or 0):.2f} USDT")
             print(f"  Total Margin Equity  : ${float(f_acct.get('totalMarginBalance', 0) or 0):.2f} USDT")
             print(f"  Available Margin     : ${float(f_acct.get('availableBalance', 0) or 0):.2f} USDT")

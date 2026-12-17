@@ -34,7 +34,7 @@ def _load_json(path_str: str, default):
         return default, True, str(e)
 
 
-def run_audit(base_dir: str = ".", check_live: bool = False) -> dict:
+def run_audit(base_dir: str = ".", check_live: bool = False, test_write: bool = False) -> dict:
     base = Path(base_dir)
     issues = []
     warnings = []
@@ -153,8 +153,11 @@ def run_audit(base_dir: str = ".", check_live: bool = False) -> dict:
                         warnings.append(f"Local position {sym} in {pos_fn} has 0.0 positionAmt on Binance (may have just closed).")
                 if not ex_open and not positions:
                     passes.append("Exchange <-> local position state 100% in sync (0 open positions).")
-                if hasattr(conn, "ensure_symbol_setup"):
-                    if conn.ensure_symbol_setup("SOLUSDT", leverage=lev):
+                # Strictly read-only by default: only mutate SOLUSDT margin/leverage when explicitly requested via --test-write
+                if test_write and hasattr(conn, "ensure_symbol_setup"):
+                    if "SOLUSDT" in ex_open:
+                        warnings.append("Skipped --test-write on SOLUSDT because an active position is currently open.")
+                    elif conn.ensure_symbol_setup("SOLUSDT", leverage=lev):
                         passes.append(f"Live write & margin setup verified (SOLUSDT {lev}x {getattr(cfg, 'FUTURES_MARGIN_TYPE', 'ISOLATED')}).")
                     else:
                         err_m = getattr(conn, "last_entry_error", "") or "ensure_symbol_setup returned False"
@@ -162,10 +165,23 @@ def run_audit(base_dir: str = ".", check_live: bool = False) -> dict:
         except Exception as e:
             issues.append(f"Live Binance reconciliation check failed: {e}")
 
-    # 4. Closed-Trade Forensic Summary
+    # 4. Closed-Trade Forensic Summary (group partial fills by trade_id to match risk_manager.py & dashboard.py)
     trade_stats = {"total": 0}
     if trades:
-        pnls = [float(t.get("net_pnl_usdt", t.get("pnl_usdt", 0.0)) or 0.0) for t in trades]
+        grouped_pnls = []
+        by_tid = {}
+        for t in trades:
+            p = float(t.get("net_pnl_usdt", t.get("pnl_usdt", 0.0)) or 0.0)
+            tid = t.get("trade_id")
+            if tid:
+                if tid in by_tid:
+                    grouped_pnls[by_tid[tid]] += p
+                else:
+                    by_tid[tid] = len(grouped_pnls)
+                    grouped_pnls.append(p)
+            else:
+                grouped_pnls.append(p)
+        pnls = grouped_pnls
         wins = [x for x in pnls if x > 0]
         losses = [x for x in pnls if x <= 0]
         gw = sum(wins)
@@ -274,9 +290,10 @@ def print_audit_report(res: dict):
 def main():
     parser = argparse.ArgumentParser(description="CryptoBot Safety & Forensic Auditor")
     parser.add_argument("--dir", type=str, default=".", help="Bot workspace directory")
-    parser.add_argument("--live", action="store_true", help="Also verify live Binance account, positions & stop orders")
+    parser.add_argument("--live", action="store_true", help="Also verify live Binance account, positions & stop orders (strictly read-only)")
+    parser.add_argument("--test-write", action="store_true", help="With --live, also test ISOLATED margin & leverage setup on flat SOLUSDT")
     args = parser.parse_args()
-    res = run_audit(base_dir=args.dir, check_live=args.live)
+    res = run_audit(base_dir=args.dir, check_live=args.live, test_write=args.test_write)
     print_audit_report(res)
 
 

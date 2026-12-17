@@ -707,8 +707,9 @@ class StrategyBacktester:
 
                     best_candidates = []  # (score, side, kind, atr_to_use, tf_to_use)
 
-                    # A. Long Capitulation
-                    if valid_long_24h and (not self.is_futures or self.direction in ('long_only', 'both')):
+                    # A. Long Capitulation (always on Spot; gated on Futures by FUTURES_ENABLE_CAPITULATION_LONG)
+                    run_cap_long = (not self.is_futures) or bool(getattr(cfg, 'FUTURES_ENABLE_CAPITULATION_LONG', False))
+                    if run_cap_long and valid_long_24h and (not self.is_futures or self.direction in ('long_only', 'both')):
                         l_score = 0.0
                         l_atr = atr_val
                         l_tf = interval
@@ -765,8 +766,8 @@ class StrategyBacktester:
                         ):
                             best_candidates.append((l_score, 'LONG', 'scanner', l_atr, l_tf))
 
-                    # B. Futures Extreme Climax Short (regime-gated against BTC Bull uptrends)
-                    if self.is_futures and self.direction in ('short_only', 'both'):
+                    # B. Futures Extreme Climax Short (gated by FUTURES_ENABLE_CLIMAX_SHORT + BTC Bull block)
+                    if self.is_futures and bool(getattr(cfg, 'FUTURES_ENABLE_CLIMAX_SHORT', False)) and self.direction in ('short_only', 'both'):
                         block_bull = getattr(cfg, 'FUTURES_BLOCK_SHORTS_IN_BULL_BTC', True)
                         if not (block_bull and btc_bull_aligned is not None and is_btc_bull):
                             bb_up_val = bb_up_series.iloc[i-1]
@@ -793,6 +794,46 @@ class StrategyBacktester:
                                 if s_sc >= self.min_score:
                                     best_candidates.append((s_sc, 'SHORT', 'scanner', atr_val, interval))
 
+                    # B2. Hybrid v5C Funding-Squeeze Contrarian (Futures Only, 1h closed bars, Tier-1 Majors)
+                    if (
+                        self.is_futures
+                        and getattr(cfg, 'ENABLE_FUNDING_SQUEEZE_ENGINE', True)
+                        and fund_ffill is not None
+                        and (interval == '1h' or getattr(curr_time, 'minute', -1) == 0)
+                    ):
+                        cta_majors_fs = set(getattr(cfg, 'CTA_FUTURES_MAJORS', []) or [])
+                        fs_maj_ok = (not getattr(cfg, 'FUNDING_SQUEEZE_MAJORS_ONLY', True)) or (not cta_majors_fs) or (symbol in cta_majors_fs)
+                        max_fs_atr = float(getattr(cfg, 'FUNDING_SQUEEZE_MAX_ATR_PCT', 2.5) or 0.0)
+                        if fs_maj_ok and (max_fs_atr <= 0 or atr_pct_bar <= max_fs_atr):
+                            fn_fs = float(fund_ffill.iloc[i - 1])
+                            fs_rsi = float(rsi_series.iloc[i - 1])
+                            bb_lo_fs = bb_low_series.iloc[i - 1]
+                            bb_up_fs = bb_up_series.iloc[i - 1]
+                            fs_crash = abs(float(getattr(cfg, 'FUNDING_SQUEEZE_CRASH_GUARD_PCT', 22.0) or 22.0))
+                            hi24_fs = float(high.iloc[max(0, i - bars_24h):i].max()) if i >= bars_24h else p_high
+                            dd24_fs = ((p_close - hi24_fs) / hi24_fs * 100.0) if hi24_fs > 0 else 0.0
+                            if (
+                                self.direction in ('long_only', 'both')
+                                and fn_fs <= float(getattr(cfg, 'FUNDING_SQUEEZE_LONG_MAX_PCT', -0.030))
+                                and not np.isnan(bb_lo_fs)
+                                and p_close <= bb_lo_fs
+                                and fs_rsi <= float(getattr(cfg, 'FUNDING_SQUEEZE_LONG_MAX_RSI', 32.0))
+                                and -fs_crash <= pct_24h <= fs_crash
+                                and dd24_fs >= -fs_crash
+                            ):
+                                best_candidates.append((82.0 + min(abs(fn_fs) * 40.0, 5.0), 'LONG', 'scanner', atr_val, '1h'))
+                            elif (
+                                bool(getattr(cfg, 'FUNDING_SQUEEZE_ENABLE_SHORT', False))
+                                and self.direction in ('short_only', 'both')
+                                and (btc_bull_aligned is None or not is_btc_bull)
+                                and fn_fs >= float(getattr(cfg, 'FUNDING_SQUEEZE_SHORT_MIN_PCT', 0.035))
+                                and not np.isnan(bb_up_fs)
+                                and p_close >= bb_up_fs
+                                and fs_rsi >= float(getattr(cfg, 'FUNDING_SQUEEZE_SHORT_MIN_RSI', 70.0))
+                                and -18.0 <= pct_24h <= float(getattr(cfg, 'FUTURES_SHORT_MAX_24H_PUMP_PCT', 14.0))
+                            ):
+                                best_candidates.append((82.0 + min(fn_fs * 40.0, 5.0), 'SHORT', 'scanner', atr_val, '1h'))
+
                     # C. 4h Multi-Speed CTA Trend Rider (Breakout LONG / Breakdown SHORT)
                     if df_4h_cta is not None and curr_time in df_4h_cta.index:
                         r4 = df_4h_cta.loc[curr_time]
@@ -802,15 +843,17 @@ class StrategyBacktester:
                         min_fc = float(getattr(cfg, 'CTA_MIN_FORECAST', 0.85) or 0.85)
                         min_cta_atr = float(getattr(cfg, 'CTA_MIN_ATR_PCT', 1.15) or 0.4)
                         majors = set(getattr(cfg, 'CTA_SPOT_MAJORS', ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'LINKUSDT', 'SUIUSDT', 'AVAXUSDT', 'ADAUSDT']))
+                        fut_majors = set(getattr(cfg, 'CTA_FUTURES_MAJORS', []) or [])
                         spot_ok = self.is_futures or (not getattr(cfg, 'CTA_SPOT_MAJORS_ONLY', True)) or (symbol in majors)
-                        if not np.isnan(fc4) and not np.isnan(atr4_v) and atr4_v > 0 and c4_v > 0 and (atr4_v / c4_v * 100.0) >= min_cta_atr and not np.isnan(r4['hi_chan']):
+                        fut_ok = (not self.is_futures) or (not getattr(cfg, 'CTA_FUTURES_MAJORS_ONLY', True)) or (not fut_majors) or (symbol in fut_majors)
+                        if fut_ok and not np.isnan(fc4) and not np.isnan(atr4_v) and atr4_v > 0 and c4_v > 0 and (atr4_v / c4_v * 100.0) >= min_cta_atr and not np.isnan(r4['hi_chan']):
                             if spot_ok and (not self.is_futures or self.direction in ('long_only', 'both')):
                                 if (btc_bull_aligned is None or is_btc_bull) and fc4 >= min_fc and c4_v > float(r4['hi_chan']) and c4_v > float(r4['ema200']):
-                                    best_candidates.append((86.0 + min(abs(fc4), 6.0), 'LONG', 'cta_trend', atr4_v, '4h'))
+                                    best_candidates.append((90.0 + min(abs(fc4), 6.0), 'LONG', 'cta_trend', atr4_v, '4h'))
                             if self.is_futures and self.direction in ('short_only', 'both'):
                                 fund_now = 0.0 if fund_ffill is None else float(fund_ffill.iloc[i-1])
                                 if (btc_bull_aligned is None or not is_btc_bull) and fc4 <= -min_fc and c4_v < float(r4['lo_chan']) and c4_v < float(r4['ema200']) and fund_now >= -0.025:
-                                    best_candidates.append((86.0 + min(abs(fc4), 6.0), 'SHORT', 'cta_trend', atr4_v, '4h'))
+                                    best_candidates.append((90.0 + min(abs(fc4), 6.0), 'SHORT', 'cta_trend', atr4_v, '4h'))
 
                     if not best_candidates:
                         continue

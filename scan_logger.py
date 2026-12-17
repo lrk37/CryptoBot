@@ -127,32 +127,40 @@ def update_forward_returns(exchange, price_map: dict = None):
                     base_price = r.get('price_at_scan', 0)
 
                     is_short = str(r.get('side', 'LONG') or 'LONG').upper() == 'SHORT'
-                    # Update 1h return if age >= 3600s
-                    if r.get('price_1h') is None and age >= 3600 and base_price > 0:
+                    # Update 1h / 4h / 24h returns ONLY within bounded freshness windows so long halts/downtime
+                    # never stamp 72-hour-stale prices into 1h/4h forward-return buckets!
+                    if r.get('price_1h') is None and 3600 <= age <= 5400 and base_price > 0:
                         curr_p = _resolve_price(sym)
                         if curr_p and curr_p > 0:
                             r['price_1h'] = curr_p
                             raw_1h = ((base_price - curr_p) if is_short else (curr_p - base_price)) / base_price * 100.0
                             r['pnl_1h_pct'] = round(raw_1h, 3)
                             updated = True
+                    elif r.get('price_1h') is None and age > 5400:
+                        r['price_1h'] = 'EXPIRED'
+                        updated = True
 
-                    # Update 4h return if age >= 14400s
-                    if r.get('price_4h') is None and age >= 14400 and base_price > 0:
+                    if r.get('price_4h') is None and 14400 <= age <= 18000 and base_price > 0:
                         curr_p = _resolve_price(sym)
                         if curr_p and curr_p > 0:
                             r['price_4h'] = curr_p
                             raw_4h = ((base_price - curr_p) if is_short else (curr_p - base_price)) / base_price * 100.0
                             r['pnl_4h_pct'] = round(raw_4h, 3)
                             updated = True
+                    elif r.get('price_4h') is None and age > 18000:
+                        r['price_4h'] = 'EXPIRED'
+                        updated = True
 
-                    # Update 24h return if age >= 86400s (tracks 4h CTA Trend follow-through)
-                    if r.get('price_24h') is None and age >= 86400 and base_price > 0:
+                    if r.get('price_24h') is None and 86400 <= age <= 100800 and base_price > 0:
                         curr_p = _resolve_price(sym)
                         if curr_p and curr_p > 0:
                             r['price_24h'] = curr_p
                             raw_24h = ((base_price - curr_p) if is_short else (curr_p - base_price)) / base_price * 100.0
                             r['pnl_24h_pct'] = round(raw_24h, 3)
                             updated = True
+                    elif r.get('price_24h') is None and age > 100800:
+                        r['price_24h'] = 'EXPIRED'
+                        updated = True
 
                     new_lines.append(json.dumps(r) + "\n")
                 except Exception as line_err:

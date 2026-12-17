@@ -11,6 +11,7 @@ Features & Improvements:
   - Volatility-adjusted breakout quality (Breakout / ATR >= 0.2)
 """
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -53,6 +54,7 @@ class MarketScanner:
         self._btc_regime_cache = None
         self._btc_cache_time = 0
         self._btc_cache_hour = -1
+        self._scan_kline_cache = threading.local()
 
     def check_btc_regime(self) -> str:
         """Returns 'BULLISH' if last closed 1h BTC candle >= EMA200, otherwise 'BEARISH' (fails closed)."""
@@ -222,6 +224,20 @@ class MarketScanner:
         max_4h_age = max(base_max_age, 2700.0)
         return (time.time() % 14400.0) <= max_4h_age
 
+    def _get_candles_cached(self, symbol: str, interval: str, limit: int, cache: Optional[dict] = None):
+        """Fetch candles using a per-symbol scan cache so 1h klines are never requested 3x in one scan."""
+        if cache is None:
+            cache = getattr(self._scan_kline_cache, 'cache', None)
+        if cache is not None:
+            key = (symbol, interval)
+            cached = cache.get(key)
+            if cached is not None and len(cached) >= min(limit, 50):
+                return cached
+        df = self.exchange.get_candles(symbol, interval=interval, limit=limit)
+        if cache is not None and df is not None:
+            cache[(symbol, interval)] = df
+        return df
+
     def _analyze_cta_trend_4h(self, symbol: str, is_futures: bool, direction: str) -> Optional[ScanResult]:
         """Multi-Speed 4h CTA Trend Rider (Man AHL / Carver 3-Speed EWMA + 20d Donchian + Chandelier ATR)."""
         if not getattr(self.cfg, 'ENABLE_CTA_TREND_ENGINE', False):
@@ -238,7 +254,7 @@ class MarketScanner:
             tf = getattr(self.cfg, 'CTA_TREND_INTERVAL', '4h')
             donch_bars = max(20, int(getattr(self.cfg, 'CTA_DONCHIAN_BARS', 120) or 120))
             req_bars = max(220, donch_bars + 90)
-            df = self.exchange.get_candles(symbol, interval=tf, limit=max(300, req_bars + 10))
+            df = self.exchange.get_candles(symbol, interval=tf, limit=max(500, req_bars + 10))
             if df is None or len(df) < req_bars:
                 return None
             if not isinstance(df.index, pd.DatetimeIndex):
@@ -303,7 +319,7 @@ class MarketScanner:
                 min_age = int(getattr(self.cfg, 'MIN_LISTING_AGE_DAYS', 60) or 0)
                 if min_age > 0:
                     age_d = self.exchange.get_listing_age_days(symbol, min_days=min_age)
-                    if age_d is not None and age_d < min_age:
+                    if age_d is None or age_d < min_age:
                         return None
 
             max_spread = float(getattr(self.cfg, 'MAX_SPREAD_PCT', 0.25) or 0.25)
@@ -343,7 +359,8 @@ class MarketScanner:
             adx_val = float(dx.ewm(alpha=1 / 14, adjust=False).mean().fillna(0.0).iloc[-1])
             is_aplus = bool(abs(forecast) >= 1.6 and vol_ratio >= 1.5 and adx_val >= 25.0)
 
-            score = round(86.0 + min(abs(forecast), 6.0), 2)
+            # 4h CTA scores 90..96 so Tier-1 multi-day trends ALWAYS outrank 1h mean-reversion signals (matching 2Y backtest)
+            score = round(90.0 + min(abs(forecast), 6.0), 2)
             label = "20d Donchian breakout" if t_side == 'LONG' else "20d Donchian breakdown"
             aplus_tag = " [A+]" if is_aplus else ""
             return ScanResult(
@@ -409,87 +426,100 @@ class MarketScanner:
         is_futures = str(getattr(self.cfg, 'TRADING_MARKET', 'spot') or 'spot').lower() == 'futures'
         direction = str(getattr(self.cfg, 'FUTURES_DIRECTION', 'both') or 'both').lower() if is_futures else 'long_only'
 
-        best_long = None
-        if direction in ('both', 'long_only'):
-            if dual_tf and symbol in one_hour_only:
-                if self._is_1h_window_fresh():
-                    best_long = self._analyze_symbol_tf(symbol, '1h')
-            else:
-                res = self._analyze_symbol_tf(symbol, default_tf)
-                best_long = res
-                if dual_tf and default_tf == '15m' and (res is None or res.score < min_score):
-                    if self._is_1h_window_fresh():
-                        pct_hint = None
-                        t_map = getattr(self, '_last_tickers_24h', None) or {}
-                        if symbol in t_map:
-                            try:
-                                pct_hint = float((t_map.get(symbol) or {}).get('priceChangePercent', 0.0) or 0.0)
-                            except (TypeError, ValueError):
-                                pct_hint = None
-                        dip_24h = res.pct_change_24h if res is not None else pct_hint
-                        if dip_24h is None or dip_24h <= -1.5:
-                            res_1h = self._analyze_symbol_tf(symbol, '1h')
-                            if res_1h and res_1h.score >= min_score:
-                                best_long = res_1h
-
-        best_short = None
-        if is_futures and direction in ('both', 'short_only') and getattr(self.cfg, 'STRATEGY_MODE', 'capitulation') == 'capitulation':
-            t_map = getattr(self, '_last_tickers_24h', None) or {}
-            vol_24h = 0.0
-            if symbol in t_map:
-                try:
-                    vol_24h = float((t_map.get(symbol) or {}).get('quoteVolume', 0.0) or 0.0)
-                except (TypeError, ValueError):
-                    vol_24h = 0.0
-            min_short_vol = float(getattr(self.cfg, 'FUTURES_SHORT_MIN_VOLUME_USDT', 50_000_000) or 0.0)
-            # Only evaluate Shorts when 24h volume passes the stricter $50M major-coin floor (or when t_map wasn't populated in direct unit tests)
-            if not t_map or vol_24h >= min_short_vol:
+        self._scan_kline_cache.cache = {}
+        try:
+            run_cap_long = (not is_futures) or bool(getattr(self.cfg, 'FUTURES_ENABLE_CAPITULATION_LONG', False))
+            best_long = None
+            if run_cap_long and direction in ('both', 'long_only'):
                 if dual_tf and symbol in one_hour_only:
                     if self._is_1h_window_fresh():
-                        best_short = self._analyze_short_climax_tf(symbol, '1h')
+                        best_long = self._analyze_symbol_tf(symbol, '1h')
                 else:
-                    s_res = self._analyze_short_climax_tf(symbol, default_tf)
-                    best_short = s_res
-                    if dual_tf and default_tf == '15m' and (s_res is None or s_res.score < min_score):
+                    res = self._analyze_symbol_tf(symbol, default_tf)
+                    best_long = res
+                    if dual_tf and default_tf == '15m' and (res is None or res.score < min_score):
                         if self._is_1h_window_fresh():
-                            s_1h = self._analyze_short_climax_tf(symbol, '1h')
-                            if s_1h and s_1h.score >= min_score:
-                                best_short = s_1h
+                            pct_hint = None
+                            t_map = getattr(self, '_last_tickers_24h', None) or {}
+                            if symbol in t_map:
+                                try:
+                                    pct_hint = float((t_map.get(symbol) or {}).get('priceChangePercent', 0.0) or 0.0)
+                                except (TypeError, ValueError):
+                                    pct_hint = None
+                            dip_24h = res.pct_change_24h if res is not None else pct_hint
+                            if dip_24h is None or dip_24h <= -1.5:
+                                res_1h = self._analyze_symbol_tf(symbol, '1h')
+                                if res_1h and res_1h.score >= min_score:
+                                    best_long = res_1h
 
-        candidates_out = [c for c in (best_long, best_short) if c is not None]
-        if (
-            is_futures
-            and getattr(self.cfg, 'ENABLE_FUNDING_SQUEEZE_ENGINE', False)
-            and getattr(self.cfg, 'STRATEGY_MODE', 'capitulation') == 'capitulation'
-            and self._is_1h_window_fresh()
-        ):
-            fs_res = self._analyze_funding_squeeze_1h(
-                symbol, direction=direction, btc_regime=btc_regime
-            )
-            if fs_res is not None:
-                candidates_out.append(fs_res)
-        if getattr(self.cfg, 'ENABLE_CTA_TREND_ENGINE', False) and self._is_4h_window_fresh():
-            cta_res = self._analyze_cta_trend_4h(symbol, is_futures=is_futures, direction=direction)
-            if cta_res is not None:
-                candidates_out.append(cta_res)
-        if btc_regime:
-            candidates_out = [c for c in candidates_out if self._is_regime_allowed(c, btc_regime, is_futures)]
-        if not candidates_out:
-            return None
-        candidates_out.sort(key=lambda x: (round(float(x.score), 4), float(getattr(x, 'breakout_atr_ratio', 0.0) or 0.0)), reverse=True)
-        return candidates_out[0]
+            best_short = None
+            if (
+                is_futures
+                and bool(getattr(self.cfg, 'FUTURES_ENABLE_CLIMAX_SHORT', False))
+                and direction in ('both', 'short_only')
+                and getattr(self.cfg, 'STRATEGY_MODE', 'capitulation') == 'capitulation'
+            ):
+                t_map = getattr(self, '_last_tickers_24h', None) or {}
+                vol_24h = 0.0
+                if symbol in t_map:
+                    try:
+                        vol_24h = float((t_map.get(symbol) or {}).get('quoteVolume', 0.0) or 0.0)
+                    except (TypeError, ValueError):
+                        vol_24h = 0.0
+                min_short_vol = float(getattr(self.cfg, 'FUTURES_SHORT_MIN_VOLUME_USDT', 50_000_000) or 0.0)
+                # Only evaluate Shorts when 24h volume passes the stricter $50M major-coin floor (or when t_map wasn't populated in direct unit tests)
+                if not t_map or vol_24h >= min_short_vol:
+                    if dual_tf and symbol in one_hour_only:
+                        if self._is_1h_window_fresh():
+                            best_short = self._analyze_short_climax_tf(symbol, '1h')
+                    else:
+                        s_res = self._analyze_short_climax_tf(symbol, default_tf)
+                        best_short = s_res
+                        if dual_tf and default_tf == '15m' and (s_res is None or s_res.score < min_score):
+                            if self._is_1h_window_fresh():
+                                s_1h = self._analyze_short_climax_tf(symbol, '1h')
+                                if s_1h and s_1h.score >= min_score:
+                                    best_short = s_1h
+
+            candidates_out = [c for c in (best_long, best_short) if c is not None]
+            if (
+                is_futures
+                and getattr(self.cfg, 'ENABLE_FUNDING_SQUEEZE_ENGINE', False)
+                and getattr(self.cfg, 'STRATEGY_MODE', 'capitulation') == 'capitulation'
+                and self._is_1h_window_fresh()
+            ):
+                fs_res = self._analyze_funding_squeeze_1h(
+                    symbol, direction=direction, btc_regime=btc_regime
+                )
+                if fs_res is not None:
+                    candidates_out.append(fs_res)
+            if getattr(self.cfg, 'ENABLE_CTA_TREND_ENGINE', False) and self._is_4h_window_fresh():
+                cta_res = self._analyze_cta_trend_4h(symbol, is_futures=is_futures, direction=direction)
+                if cta_res is not None:
+                    candidates_out.append(cta_res)
+            if btc_regime:
+                candidates_out = [c for c in candidates_out if self._is_regime_allowed(c, btc_regime, is_futures)]
+            if not candidates_out:
+                return None
+            candidates_out.sort(key=lambda x: (round(float(x.score), 4), float(getattr(x, 'breakout_atr_ratio', 0.0) or 0.0)), reverse=True)
+            return candidates_out[0]
+        finally:
+            self._scan_kline_cache.cache = None
 
     def _analyze_funding_squeeze_1h(
-        self, symbol: str, direction: str = 'both', btc_regime: Optional[str] = None
+        self, symbol: str, direction: str = 'both', btc_regime: Optional[str] = None,
+        kline_cache: Optional[dict] = None,
     ) -> Optional[ScanResult]:
-        """Hybrid v5C: Crash-Safe Perpetual Funding-Squeeze Contrarian on closed 1h bars.
+        """Hybrid v5C: Crash-Safe Perpetual Funding-Squeeze Contrarian on closed 1h bars (Tier-1 Majors).
 
-        - Short-Squeeze LONG: 8h-equiv funding <= -0.030% + 1h Close <= Lower BB + RSI <= 32 (crash-guarded >= -22%).
-        - Long-Squeeze SHORT (Bear-BTC only): 8h-equiv funding >= +0.035% + 1h Close >= Upper BB + RSI >= 70 (<= +22%).
+        - Short-Squeeze LONG (73.9% WR, PF 1.45 in 2Y backtest): 8h-equiv funding <= -0.030% + 1h Close <= Lower BB + RSI <= 32.
+        - Long-Squeeze SHORT: Disabled by default (`FUNDING_SQUEEZE_ENABLE_SHORT=False`; 0 trades on majors in 2Y backtest).
         """
         try:
             t_map = getattr(self, '_last_tickers_24h', None) or {}
             cta_majors = set(getattr(self.cfg, 'CTA_FUTURES_MAJORS', []) or [])
+            if getattr(self.cfg, 'FUNDING_SQUEEZE_MAJORS_ONLY', True) and cta_majors and symbol not in cta_majors:
+                return None
             min_fs_vol = float(getattr(self.cfg, 'FUNDING_SQUEEZE_MIN_VOLUME_USDT', 50_000_000) or 0.0)
             if t_map and symbol not in cta_majors:
                 try:
@@ -512,16 +542,17 @@ class MarketScanner:
 
             long_max_f = float(getattr(self.cfg, 'FUNDING_SQUEEZE_LONG_MAX_PCT', -0.030))
             short_min_f = float(getattr(self.cfg, 'FUNDING_SQUEEZE_SHORT_MIN_PCT', 0.035))
+            allow_fs_short = bool(getattr(self.cfg, 'FUNDING_SQUEEZE_ENABLE_SHORT', False))
             fs_side = None
             if direction in ('both', 'long_only') and fund_pct <= long_max_f:
                 fs_side = 'LONG'
-            elif direction in ('both', 'short_only') and fund_pct >= short_min_f and btc_regime != 'BULLISH':
+            elif allow_fs_short and direction in ('both', 'short_only') and fund_pct >= short_min_f and btc_regime != 'BULLISH':
                 fs_side = 'SHORT'
             if fs_side is None:
                 return None
 
             limit = getattr(self.cfg, 'SCANNER_CANDLE_LIMIT', 500)
-            df = self.exchange.get_candles(symbol, interval='1h', limit=limit)
+            df = self._get_candles_cached(symbol, '1h', limit, cache=kline_cache)
             if df is None or len(df) < 50:
                 return None
 
@@ -542,14 +573,17 @@ class MarketScanner:
             ref_24h = float(close.iloc[-25])
             pct_24h = ((last_close - ref_24h) / ref_24h) * 100.0 if ref_24h > 0 else 0.0
             rolling_24h_high = float(high.iloc[-24:].max())
+            rolling_24h_low = float(low.iloc[-24:].min())
             dd_from_high_24h = ((last_close - rolling_24h_high) / rolling_24h_high) * 100.0 if rolling_24h_high > 0 else 0.0
+            pump_from_low_24h = ((last_close - rolling_24h_low) / rolling_24h_low) * 100.0 if rolling_24h_low > 0 else 0.0
             crash_lim = abs(float(getattr(self.cfg, 'FUNDING_SQUEEZE_CRASH_GUARD_PCT', 22.0) or 22.0))
+            max_short_pump = float(getattr(self.cfg, 'FUTURES_SHORT_MAX_24H_PUMP_PCT', 14.0))
 
             if fs_side == 'LONG':
                 if pct_24h < -crash_lim or dd_from_high_24h < -crash_lim or pct_24h > crash_lim:
                     return None
             else:
-                if pct_24h > crash_lim or pct_24h < -18.0:
+                if pct_24h > max_short_pump or pump_from_low_24h > (max_short_pump + 4.0) or pct_24h < -18.0:
                     return None
 
             # Forming-candle chase/breakdown guard
@@ -580,6 +614,23 @@ class MarketScanner:
             if atr_pct < float(getattr(self.cfg, 'STABLECOIN_ATR_THRESHOLD', 0.3) or 0.3):
                 return None
 
+            # Hard Max-ATR% & Stop-Geometry Guard (prevents placing <1.8x ATR stops on 4-5% ATR coins!)
+            max_fs_atr = float(getattr(self.cfg, 'FUNDING_SQUEEZE_MAX_ATR_PCT', 2.5) or 0.0)
+            if max_fs_atr > 0 and atr_pct > max_fs_atr:
+                log.info(f"[SCANNER FS] {symbol} skipped - 1h ATR too volatile ({atr_pct:.2f}% > {max_fs_atr:.2f}%)")
+                return None
+            min_sl_atr_ratio = float(getattr(self.cfg, 'MIN_SL_ATR_RATIO', 1.8) or 0.0)
+            if min_sl_atr_ratio > 0 and atr_pct > 0:
+                from risk_manager import compute_stops
+                sl_chk, _, _, _ = compute_stops(self.cfg, 'scanner', curr_market_price, atr_val, side=fs_side)
+                eff_sl_pct = abs(curr_market_price - sl_chk) / max(curr_market_price, 1e-12) * 100.0
+                if eff_sl_pct < (atr_pct * min_sl_atr_ratio):
+                    log.info(
+                        f"[SCANNER FS] {symbol} skipped - clamped SL {eff_sl_pct:.2f}% < "
+                        f"{min_sl_atr_ratio:.1f}x ATR ({atr_pct * min_sl_atr_ratio:.2f}%)"
+                    )
+                    return None
+
             bb_mid = float(close.rolling(20).mean().iloc[-1])
             bb_std = float(close.rolling(20).std().iloc[-1])
             if np.isnan(bb_std) or bb_std <= 0:
@@ -601,12 +652,12 @@ class MarketScanner:
             if fs_side == 'SHORT' and not (last_close >= bb_up and rsi >= min_short_rsi):
                 return None
 
-            # Standard live listing-age, spread, and orderbook wall checks
+            # Standard live listing-age (fail-closed), spread, and orderbook wall checks
             if getattr(self.cfg, 'ENABLE_LISTING_AGE_FILTER', True):
                 min_age_days = int(getattr(self.cfg, 'MIN_LISTING_AGE_DAYS', 60) or 0)
                 if min_age_days > 0 and hasattr(self.exchange, 'get_listing_age_days'):
                     age_days = self.exchange.get_listing_age_days(symbol, min_days=min_age_days)
-                    if age_days is not None and age_days < min_age_days:
+                    if age_days is None or age_days < min_age_days:
                         return None
 
             max_spread = float(getattr(self.cfg, 'MAX_SPREAD_PCT', 0.25) or 0.25)
@@ -632,8 +683,10 @@ class MarketScanner:
             vol_ratio = float(vol.iloc[-1] / vol_ma) if vol_ma > 0 else 1.0
             ema21 = float(close.ewm(span=21, adjust=False).mean().iloc[-1])
             stretch_pct = abs(ema21 - last_close) / last_close * 100.0
-            score = round(85.0 + min(abs(fund_pct) * 40.0, 8.0), 2)
-            is_aplus = bool(abs(fund_pct) >= 0.060)
+            # Score 82..87 (below 4h CTA 90..96 so Tier-1 trend waves always keep slot priority)
+            score = round(82.0 + min(abs(fund_pct) * 40.0, 5.0), 2)
+            aplus_ok = bool(getattr(self.cfg, 'FUNDING_SQUEEZE_APLUS_ENABLED', False))
+            is_aplus = bool(aplus_ok and abs(fund_pct) >= 0.060)
             ap_tag = " [A+]" if is_aplus else ""
             label = "Short-Squeeze LONG" if fs_side == 'LONG' else "Long-Squeeze SHORT"
 
@@ -665,11 +718,11 @@ class MarketScanner:
             log.debug(f"[SCANNER FUNDING SQUEEZE] {symbol} skipped: {e}")
             return None
 
-    def _analyze_short_climax_tf(self, symbol: str, tf: str) -> Optional[ScanResult]:
+    def _analyze_short_climax_tf(self, symbol: str, tf: str, kline_cache: Optional[dict] = None) -> Optional[ScanResult]:
         """Validated Futures Extreme Climax Short (RSI >= 83 + Upper BB + Climax Volume + Anti-Squeeze Guards)."""
         try:
             limit = getattr(self.cfg, 'SCANNER_CANDLE_LIMIT', 500)
-            df = self.exchange.get_candles(symbol, interval=tf, limit=limit)
+            df = self._get_candles_cached(symbol, tf, limit, cache=kline_cache)
             if df is None or len(df) < 50:
                 return None
 
@@ -708,6 +761,16 @@ class MarketScanner:
             atr_pct = ((atr_val / last_close) * 100.0) if (last_close > 0 and not np.isnan(atr_val)) else 0.0
             if atr_pct < getattr(self.cfg, 'STABLECOIN_ATR_THRESHOLD', 0.3):
                 return None
+            max_sh_atr = float(getattr(self.cfg, 'FUNDING_SQUEEZE_MAX_ATR_PCT', 2.5) or 0.0)
+            if max_sh_atr > 0 and atr_pct > max_sh_atr:
+                return None
+            min_sl_atr_ratio = float(getattr(self.cfg, 'MIN_SL_ATR_RATIO', 1.8) or 0.0)
+            if min_sl_atr_ratio > 0 and atr_pct > 0:
+                from risk_manager import compute_stops
+                sl_chk, _, _, _ = compute_stops(self.cfg, 'scanner', curr_market_price, atr_val, side='SHORT')
+                eff_sl_pct = abs(curr_market_price - sl_chk) / max(curr_market_price, 1e-12) * 100.0
+                if eff_sl_pct < (atr_pct * min_sl_atr_ratio):
+                    return None
 
             # Forming-bar guard: skip if move already reversed downward or is actively squeezing higher
             live_close = float(df['close'].iloc[-1])
@@ -743,12 +806,12 @@ class MarketScanner:
             if not (last_close >= bb_up and rsi >= 83.0 and stretch_up_pct >= req_stretch and vol_ratio >= 2.2):
                 return None
 
-            # Passed Extreme Climax technical gate -> run listing-age, spread, orderbook, and funding checks
+            # Passed Extreme Climax technical gate -> run listing-age (fail-closed), spread, orderbook, and funding checks
             if getattr(self.cfg, 'ENABLE_LISTING_AGE_FILTER', True):
                 min_age_days = int(getattr(self.cfg, 'MIN_LISTING_AGE_DAYS', 60) or 0)
                 if min_age_days > 0 and hasattr(self.exchange, 'get_listing_age_days'):
                     age_days = self.exchange.get_listing_age_days(symbol, min_days=min_age_days)
-                    if age_days is not None and age_days < min_age_days:
+                    if age_days is None or age_days < min_age_days:
                         return None
 
             max_spread = getattr(self.cfg, 'MAX_SPREAD_PCT', 0.25)
@@ -815,10 +878,10 @@ class MarketScanner:
             log.warning(f"[SCANNER SHORT ERROR] Failed to analyze {symbol}: {e}")
             return None
 
-    def _analyze_symbol_tf(self, symbol: str, tf: str) -> Optional[ScanResult]:
+    def _analyze_symbol_tf(self, symbol: str, tf: str, kline_cache: Optional[dict] = None) -> Optional[ScanResult]:
         try:
             limit = getattr(self.cfg, 'SCANNER_CANDLE_LIMIT', 500)
-            df = self.exchange.get_candles(symbol, interval=tf, limit=limit)
+            df = self._get_candles_cached(symbol, tf, limit, cache=kline_cache)
 
             if df is None or len(df) < 50:
                 return None
@@ -1074,13 +1137,13 @@ class MarketScanner:
                     timeframe=tf
                 )
 
-            # --- HARD BLOCK 3a: Listing Age Filter (skip brand-new unseasoned listings < MIN_LISTING_AGE_DAYS) ---
+            # --- HARD BLOCK 3a: Listing Age Filter (fail-closed: skip unseasoned or unverifiable listings) ---
             if strategy_mode == 'capitulation' and getattr(self.cfg, 'ENABLE_LISTING_AGE_FILTER', True):
                 min_age_days = int(getattr(self.cfg, 'MIN_LISTING_AGE_DAYS', 60) or 0)
                 if min_age_days > 0 and hasattr(self.exchange, 'get_listing_age_days'):
                     age_days = self.exchange.get_listing_age_days(symbol, min_days=min_age_days)
-                    if age_days is not None and age_days < min_age_days:
-                        log.info(f"[SCANNER] {symbol} skipped - new listing ({age_days}d < {min_age_days}d minimum)")
+                    if age_days is None or age_days < min_age_days:
+                        log.info(f"[SCANNER] {symbol} skipped - new/unverified listing ({age_days}d < {min_age_days}d minimum)")
                         return None
 
             # --- HARD BLOCK 3b: Bid-Ask Spread Filter (only queried for actual setup candidates) ---

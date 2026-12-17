@@ -181,6 +181,7 @@ def collect_dashboard_state(base_dir: str = ".") -> dict:
             "stop_loss": sl,
             "take_profit": tp,
             "highest_price": float(p.get("highest_price", entry_px) or entry_px),
+            "lowest_price": float(p.get("lowest_price", entry_px) or entry_px),
             "unrealized_pct": round(unreal_pct, 2),
             "unrealized_usdt": round(unreal_usdt, 4),
             "held_sec": held_sec,
@@ -238,7 +239,10 @@ def collect_dashboard_state(base_dir: str = ".") -> dict:
             "consecutive_losses": int(loss_state.get("losses", 0) or 0),
             "max_consecutive_losses": int(getattr(cfg, "MAX_CONSECUTIVE_LOSSES", 2)),
             "loss_halt_remaining_sec": loss_halt_rem,
-            "halted": bool(loss_state.get("halted", False)) and loss_state.get("today") == str(datetime.now(timezone.utc).date()),
+            "halted": bool(loss_state.get("halted", False)) and (
+                loss_state.get("today") == str(datetime.now(timezone.utc).date())
+                or "peak equity drawdown" in str(loss_state.get("halt_reason", "") or "").lower()
+            ),
             "halt_reason": str(loss_state.get("halt_reason", "") or ""),
         },
         "stats": {
@@ -755,7 +759,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description="CryptoBot Live Web Dashboard (Read-Only)")
-    parser.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1; pass 0.0.0.0 with DASHBOARD_PASSWORD for remote access)")
     parser.add_argument("--port", type=int, default=8050, help="Bind port (default: 8050)")
     args = parser.parse_args()
 

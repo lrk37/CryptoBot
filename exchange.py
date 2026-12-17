@@ -27,7 +27,7 @@ NON_RETRYABLE_CODES = {
     -1002, -1013, -1102, -1111, -1116, -1117, -1121,
     -2008, -2010, -2014, -2015, -2019, -2021, -2022,
     -4003, -4014, -4046, -4047, -4048, -4061, -4067,
-    -4120, -4131, -4164, -4168, -5022,
+    -4120, -4130, -4131, -4164, -4168, -5022,
 }
 TERMINAL_ORDER_STATUSES = ('FILLED', 'CANCELED', 'EXPIRED', 'REJECTED', 'EXPIRED_IN_MATCH')
 NON_TERMINAL_ORDER_STATUSES = ('NEW', 'PENDING_NEW', 'PARTIALLY_FILLED')
@@ -104,6 +104,7 @@ class BinanceConnector:
 
         self._info_cache = {}
         self._info_cache_ts = {}
+        self._cache_lock = threading.RLock()
         self._balance_cache = {}
         self._total_balance_cache = {}
         self._balance_cache_time = 0
@@ -441,7 +442,12 @@ class BinanceConnector:
     def get_listing_age_days(self, symbol: str, min_days: int = 60) -> Optional[int]:
         """Return completed daily candles on Binance Spot (cached permanently once >= min_days)."""
         now = time.time()
-        cached = self._listing_age_cache.get(symbol)
+        lock = getattr(self, '_cache_lock', None)
+        if lock:
+            with lock:
+                cached = self._listing_age_cache.get(symbol)
+        else:
+            cached = self._listing_age_cache.get(symbol)
         if cached is not None:
             age_d, ts = cached
             if age_d >= min_days or (now - ts) < 21600.0:
@@ -453,24 +459,33 @@ class BinanceConnector:
                 return None
             # Subtract 1 for the currently forming daily candle
             age_days = max(0, len(raw) - 1)
-            self._listing_age_cache[symbol] = (age_days, now)
+            if lock:
+                with lock:
+                    self._listing_age_cache[symbol] = (age_days, now)
+            else:
+                self._listing_age_cache[symbol] = (age_days, now)
             return age_days
         except Exception as e:
             log.warning(f"Listing age lookup failed for {symbol}: {e}")
             return None
 
+    def get_funding_interval_hours_cached(self, symbol: str) -> int:
+        """Return cached Binance USD-M funding interval in hours (default 8h if standard)."""
+        with self._fapi_lock:
+            return int(getattr(self, '_funding_interval_cache', {}).get(symbol, 8) or 8)
+
     def get_funding_8h_equiv_cached(self, symbol: str) -> Optional[float]:
-        """Fast 8h-normalized funding rate (%) lookup backed by the shared 5-min premiumIndex + 1h fundingInfo cache."""
+        """Fast 8h-normalized funding rate (%) lookup backed by shared 5m premiumIndex + 15m fundingInfo cache."""
         now = time.time()
         with self._fapi_lock:
             need_funding = (now - self._funding_cache_time) > 300.0 or not self._funding_cache
             need_intervals = (
-                (now - getattr(self, '_funding_interval_cache_time', 0.0)) > 3600.0
+                (now - getattr(self, '_funding_interval_cache_time', 0.0)) > 900.0
                 or not getattr(self, '_funding_interval_cache', None)
             )
         if need_intervals:
             try:
-                r_fi = self._fapi_session.get('https://fapi.binance.com/fapi/v1/fundingInfo', timeout=3.0)
+                r_fi = self._fapi_session.get('https://fapi.binance.com/fapi/v1/fundingInfo', timeout=4.0)
                 if r_fi.status_code == 200:
                     fi_rows = r_fi.json()
                     if isinstance(fi_rows, list):
@@ -489,11 +504,11 @@ class BinanceConnector:
                             self._funding_interval_cache = iv_map
                             self._funding_interval_cache_time = now
             except Exception as e:
-                log.debug(f"[FUTURES] Public fundingInfo refresh skipped: {e}")
+                log.warning(f"[FUTURES] Public fundingInfo refresh failed (intervals may default to 8h): {e}")
 
         if need_funding:
             try:
-                resp = self._fapi_session.get('https://fapi.binance.com/fapi/v1/premiumIndex', timeout=3.0)
+                resp = self._fapi_session.get('https://fapi.binance.com/fapi/v1/premiumIndex', timeout=4.0)
                 if resp.status_code == 200:
                     data = resp.json()
                     if isinstance(data, list):
@@ -775,6 +790,26 @@ class BinanceConnector:
     def _get_symbol_info(self, symbol):
         now = time.time()
         ttl = float(getattr(self.cfg, 'SYMBOL_INFO_CACHE_TTL', 21600))
+        lock = getattr(self, '_cache_lock', None)
+        if lock:
+            with lock:
+                ts_map = getattr(self, '_info_cache_ts', None)
+                if ts_map is None:
+                    self._info_cache_ts = {}
+                    ts_map = self._info_cache_ts
+                cached_at = ts_map.get(symbol, 0.0)
+                if symbol in self._info_cache and (ttl <= 0 or (now - cached_at) <= ttl):
+                    return self._info_cache.get(symbol)
+            try:
+                info = self._retry(self.client.get_symbol_info, symbol=symbol)
+                if info:
+                    with lock:
+                        self._info_cache[symbol] = info
+                        self._info_cache_ts[symbol] = now
+            except Exception as e:
+                log.warning(f"Failed to get symbol info for {symbol}: {e}")
+            with lock:
+                return self._info_cache.get(symbol)
         ts_map = getattr(self, '_info_cache_ts', None)
         if ts_map is None:
             self._info_cache_ts = {}
@@ -1437,6 +1472,7 @@ class BinanceConnector:
             return None
 
         log.info(f"[OCO ORDER] Submitting OCO Sell for {symbol} | Qty: {qty_str} | TP: {tp_str} | Trigger: {stop_trigger_str} | SL Limit: {sl_limit_str}")
+        list_client_oid = self._new_client_order_id(symbol, 'OCO')
         use_v3_orderlist = hasattr(self.client, '_post') and (
             type(self.client).__module__.startswith('binance.')
             or not hasattr(self.client, 'create_oco_order')
@@ -1450,6 +1486,7 @@ class BinanceConnector:
                         True,
                         data={
                             'symbol': symbol,
+                            'listClientOrderId': list_client_oid,
                             'side': 'SELL',
                             'quantity': qty_str,
                             'aboveType': 'LIMIT_MAKER',
@@ -1540,6 +1577,7 @@ class BinanceFuturesConnector(BinanceConnector):
 
         self._info_cache = {}
         self._info_cache_ts = {}
+        self._cache_lock = threading.RLock()
         self._all_info_loaded_at = 0.0
         self._balance_cache = {}
         self._total_balance_cache = {}
@@ -1870,32 +1908,74 @@ class BinanceFuturesConnector(BinanceConnector):
 
     def get_listing_age_days(self, symbol: str, min_days: int = 60) -> Optional[int]:
         now = time.time()
-        cached = self._listing_age_cache.get(symbol)
+        lock = getattr(self, '_cache_lock', None)
+        if lock:
+            with lock:
+                cached = self._listing_age_cache.get(symbol)
+                sym_info = self._info_cache.get(symbol)
+        else:
+            cached = self._listing_age_cache.get(symbol)
+            sym_info = self._info_cache.get(symbol)
         if cached is not None:
             age_d, ts = cached
             if age_d >= min_days or (now - ts) < 21600.0:
                 return age_d
+        # Zero-extra-HTTP fast path using Futures exchangeInfo onboardDate when available
+        if sym_info is None:
+            sym_info = self._get_symbol_info(symbol)
+        if isinstance(sym_info, dict) and sym_info.get('onboardDate'):
+            try:
+                onboard_sec = float(sym_info['onboardDate']) / 1000.0
+                if onboard_sec > 1_400_000_000.0:
+                    age_days = max(0, int((now - onboard_sec) // 86400.0))
+                    if lock:
+                        with lock:
+                            self._listing_age_cache[symbol] = (age_days, now)
+                    else:
+                        self._listing_age_cache[symbol] = (age_days, now)
+                    return age_days
+            except (TypeError, ValueError):
+                pass
         try:
             req_limit = max(int(min_days) + 5, 65)
             raw = self._retry(self.market_client.futures_klines, symbol=symbol, interval='1d', limit=req_limit)
             if raw is None:
                 return None
             age_days = max(0, len(raw) - 1)
-            self._listing_age_cache[symbol] = (age_days, now)
+            if lock:
+                with lock:
+                    self._listing_age_cache[symbol] = (age_days, now)
+            else:
+                self._listing_age_cache[symbol] = (age_days, now)
             return age_days
         except Exception as e:
             log.warning(f"Futures listing age lookup failed for {symbol}: {e}")
             return None
 
     def _refresh_futures_exchange_info(self):
+        lock = getattr(self, '_cache_lock', None)
+        if lock:
+            with lock:
+                now_pre = time.time()
+                if self._info_cache and (now_pre - getattr(self, '_all_info_loaded_at', 0.0)) < 30.0:
+                    return {'symbols': list(self._info_cache.values())}
         info = self._retry(self.client.futures_exchange_info)
         now = time.time()
-        for s in (info or {}).get('symbols', []):
-            sym = s.get('symbol')
-            if sym:
-                self._info_cache[sym] = s
-                self._info_cache_ts[sym] = now
-        self._all_info_loaded_at = now
+        if lock:
+            with lock:
+                for s in (info or {}).get('symbols', []):
+                    sym = s.get('symbol')
+                    if sym:
+                        self._info_cache[sym] = s
+                        self._info_cache_ts[sym] = now
+                self._all_info_loaded_at = now
+        else:
+            for s in (info or {}).get('symbols', []):
+                sym = s.get('symbol')
+                if sym:
+                    self._info_cache[sym] = s
+                    self._info_cache_ts[sym] = now
+            self._all_info_loaded_at = now
         return info
 
     def get_all_usdt_symbols(self):
@@ -1926,6 +2006,18 @@ class BinanceFuturesConnector(BinanceConnector):
     def _get_symbol_info(self, symbol):
         now = time.time()
         ttl = float(getattr(self.cfg, 'SYMBOL_INFO_CACHE_TTL', 21600))
+        lock = getattr(self, '_cache_lock', None)
+        if lock:
+            with lock:
+                cached_at = self._info_cache_ts.get(symbol, 0.0)
+                if symbol in self._info_cache and (ttl <= 0 or (now - cached_at) <= ttl):
+                    return self._info_cache.get(symbol)
+            try:
+                self._refresh_futures_exchange_info()
+            except Exception as e:
+                log.warning(f"Failed to refresh Futures exchange info for {symbol}: {e}")
+            with lock:
+                return self._info_cache.get(symbol)
         cached_at = self._info_cache_ts.get(symbol, 0.0)
         if symbol not in self._info_cache or (ttl > 0 and (now - cached_at) > ttl):
             try:
@@ -2202,11 +2294,24 @@ class BinanceFuturesConnector(BinanceConnector):
             if code == -1021:
                 log.warning(f"[FUTURES GTX] {symbol} -1021 timestamp error; re-syncing clock before market fallback")
                 self._sync_time()
-            elif code is not None and code != -5022:
-                # Permanent rejection (e.g. -2019 insufficient margin, -4164 minNotional, -1111 precision) — do NOT double-fire Market
+            elif code in NON_RETRYABLE_CODES and code != -5022:
+                # Confirmed permanent rejection (e.g. -2019 insufficient margin, -4164 minNotional, -1111 precision)
                 self.last_entry_error = f"Entry GTX order rejected on {symbol} ({order_side}): {e}"
                 log.error(f"[FUTURES GTX REJECTED] {symbol} ({order_side}): {e}")
                 self._last_order_unsent = True
+                return None
+            elif code is not None and code != -5022:
+                # Ambiguous / transient Binance error (e.g. -1001 internal error or -1003 rate limit):
+                # Order MAY have been accepted — NEVER set _last_order_unsent=True; reconcile first!
+                log.warning(f"[FUTURES GTX AMBIGUOUS] {symbol} ({order_side}) returned {e}; reconciling before any fallback")
+                gtx_order = None
+                # Skip immediate market fallback below and jump to reconciliation
+                state_amb, rec_amb = self.reconcile_client_order_strict(symbol, gtx_oid)
+                if state_amb == 'FOUND' and rec_amb is not None:
+                    return rec_amb
+                if state_amb == 'NOT_FOUND':
+                    self.last_entry_error = f"Entry GTX order failed on {symbol} ({order_side}): {e}"
+                    self._last_order_unsent = True
                 return None
             # -5022 = Post Only rejected because book crossed (or clock re-synced after -1021) -> rotate OID and execute Market
             mkt_oid = self._new_client_order_id(symbol, order_side)
@@ -2255,6 +2360,26 @@ class BinanceFuturesConnector(BinanceConnector):
         exec_qty = float(final_gtx.get('executedQty', 0) or 0)
         if exec_qty > 0:
             self.invalidate_balance_cache()
+            exec_px = self.avg_fill_price(final_gtx) or target_px
+            exec_notional = exec_qty * exec_px
+            if exec_notional >= min_notional or exec_qty >= (maker_qty * 0.50):
+                return final_gtx
+            # Micro partial fill (< minNotional and < 50% target): top up remainder at market so slot isn't wasted
+            rem_notional = math.floor((notional_usdt - exec_notional) * 100) / 100
+            if rem_notional >= min_notional:
+                mkt_oid = self._new_client_order_id(symbol, order_side)
+                if not on_oid_update or on_oid_update(mkt_oid):
+                    top_up = self._futures_market_entry(symbol, order_side, rem_notional, client_oid=mkt_oid)
+                    if isinstance(top_up, dict) and float(top_up.get('executedQty', 0) or 0) > 0:
+                        tu_qty = float(top_up.get('executedQty', 0) or 0)
+                        tu_px = self.avg_fill_price(top_up) or exec_px
+                        tot_q = exec_qty + tu_qty
+                        w_avg = (exec_qty * exec_px + tu_qty * tu_px) / tot_q if tot_q > 0 else tu_px
+                        merged = dict(top_up)
+                        merged['executedQty'] = str(tot_q)
+                        merged['avgPrice'] = str(w_avg)
+                        merged['cumQuote'] = str(tot_q * w_avg)
+                        return merged
             return final_gtx
 
         max_chase_pct = float(getattr(self.cfg, 'MAX_FORMING_BOUNCE_PCT', 0.45) or 0.45)
@@ -2499,23 +2624,35 @@ class BinanceFuturesConnector(BinanceConnector):
         return list(std_orders or []) + list(algo_orders or [])
 
     def _create_algo_conditional(self, symbol: str, side: str, order_type: str, trigger_price_str: str):
-        """Submit conditional order via Binance's dedicated `POST /fapi/v1/algoOrder` endpoint."""
-        return self._retry(
-            self.client._request_futures_api,
-            'post',
-            'algoOrder',
-            True,
-            data={
-                'algoType': 'CONDITIONAL',
-                'symbol': symbol,
-                'side': side,
-                'type': order_type,
-                'triggerPrice': trigger_price_str,
-                'closePosition': 'true',
-                'workingType': 'MARK_PRICE',
-                'priceProtect': 'TRUE',
-            },
-        )
+        """Submit conditional order via Binance's dedicated `POST /fapi/v1/algoOrder` with deterministic `clientAlgoId`."""
+        client_algo_id = self._new_client_order_id(symbol, 'SL' if 'STOP' in order_type else 'TP')
+        try:
+            return self._retry(
+                self.client._request_futures_api,
+                'post',
+                'algoOrder',
+                True,
+                data={
+                    'algoType': 'CONDITIONAL',
+                    'symbol': symbol,
+                    'side': side,
+                    'type': order_type,
+                    'triggerPrice': trigger_price_str,
+                    'closePosition': 'true',
+                    'workingType': 'MARK_PRICE',
+                    'priceProtect': 'TRUE',
+                    'clientAlgoId': client_algo_id,
+                },
+            )
+        except BinanceAPIException as e:
+            if getattr(e, 'code', None) == -4130:
+                # Duplicate closePosition order already exists on Binance (e.g. accepted before prior HTTP timeout)
+                existing_algos = self._get_open_algo_orders_strict(symbol) or []
+                for ao in existing_algos:
+                    if str(ao.get('orderType') or ao.get('type') or '').upper() == order_type and ao.get('algoId') is not None:
+                        log.info(f"[FUTURES ALGO IDEMPOTENT] Reused existing {order_type} algoId={ao.get('algoId')} for {symbol}")
+                        return ao
+            raise
 
     def create_oco_sell(self, symbol, quantity, take_profit, stop_loss, side: str = 'LONG'):
         """Place exchange-native MARK_PRICE STOP_MARKET + TAKE_PROFIT_MARKET protective bracket on USD-M Futures.
@@ -2603,6 +2740,7 @@ class BinanceFuturesConnector(BinanceConnector):
                 }
 
         # 2. Fallback path: `futures_create_order` (`/fapi/v1/order`)
+        sl_client_oid = self._new_client_order_id(symbol, 'SL')
         try:
             sl_order = self._retry(
                 self.client.futures_create_order,
@@ -2613,15 +2751,23 @@ class BinanceFuturesConnector(BinanceConnector):
                 closePosition='true',
                 workingType='MARK_PRICE',
                 priceProtect='TRUE',
+                newClientOrderId=sl_client_oid,
             )
         except (BinanceAPIException, BinanceOrderException) as e:
             code = getattr(e, 'code', None)
-            if code == -1013:
-                self._last_oco_filter_rejected = True
-            elif code == -2021:
-                self._last_oco_immediate_trigger = True
-            log.warning(f"[FUTURES SL FAILED] Could not place STOP_MARKET for {symbol}: {e}")
-            return None
+            if code == -4130:
+                existing_std = self.get_open_orders_strict(symbol) or []
+                sl_order = next((o for o in existing_std if str(o.get('type', '')).upper() == 'STOP_MARKET' and o.get('orderId') is not None), None)
+                if sl_order is None:
+                    log.warning(f"[FUTURES SL FAILED] -4130 on {symbol} and no existing STOP_MARKET found: {e}")
+                    return None
+            else:
+                if code == -1013:
+                    self._last_oco_filter_rejected = True
+                elif code == -2021:
+                    self._last_oco_immediate_trigger = True
+                log.warning(f"[FUTURES SL FAILED] Could not place STOP_MARKET for {symbol}: {e}")
+                return None
         except Exception as e:
             log.warning(f"[FUTURES SL FAILED] Could not place STOP_MARKET for {symbol}: {e}")
             return None
@@ -2631,6 +2777,7 @@ class BinanceFuturesConnector(BinanceConnector):
             return None
 
         # STOP_MARKET is now LIVE on Binance — NEVER cancel it if TAKE_PROFIT_MARKET fails!
+        tp_client_oid = self._new_client_order_id(symbol, 'TP')
         try:
             tp_order = self._retry(
                 self.client.futures_create_order,
@@ -2641,8 +2788,25 @@ class BinanceFuturesConnector(BinanceConnector):
                 closePosition='true',
                 workingType='MARK_PRICE',
                 priceProtect='TRUE',
+                newClientOrderId=tp_client_oid,
             )
             tp_oid = (tp_order or {}).get('orderId')
+        except BinanceAPIException as tp_err:
+            if getattr(tp_err, 'code', None) == -4130:
+                existing_std = self.get_open_orders_strict(symbol) or []
+                tp_found = next((o for o in existing_std if str(o.get('type', '')).upper() == 'TAKE_PROFIT_MARKET' and o.get('orderId') is not None), None)
+                tp_oid = tp_found.get('orderId') if tp_found else None
+            else:
+                log.warning(
+                    f"[FUTURES PARTIAL PROTECTION] {symbol} STOP_MARKET (orderId={sl_oid}) is ACTIVE on Binance, "
+                    f"but TAKE_PROFIT_MARKET failed ({tp_err}); preserving exchange Stop-Loss!"
+                )
+                return {
+                    'orderListId': f"{sl_oid}:NONE",
+                    'sl_order_id': sl_oid,
+                    'tp_order_id': None,
+                    'partial_protection': True,
+                }
         except Exception as tp_err:
             log.warning(
                 f"[FUTURES PARTIAL PROTECTION] {symbol} STOP_MARKET (orderId={sl_oid}) is ACTIVE on Binance, "
@@ -2723,9 +2887,16 @@ class BinanceFuturesConnector(BinanceConnector):
             avg_px = raw_act_px if raw_act_px > 0 else float(cand.get('triggerPrice') or 0.0)
             ts = int(cand.get('updateTime') or cand.get('origTime') or 0)
 
-            if actual_oid and str(actual_oid).strip() and hasattr(self.client, 'futures_get_order'):
+            actual_oid_int = 0
+            if actual_oid is not None and str(actual_oid).strip():
                 try:
-                    real_ord = self._retry(self.client.futures_get_order, symbol=symbol, orderId=int(actual_oid))
+                    actual_oid_int = int(str(actual_oid).strip())
+                except (TypeError, ValueError):
+                    actual_oid_int = 0
+
+            if actual_oid_int > 0 and hasattr(self.client, 'futures_get_order'):
+                try:
+                    real_ord = self._retry(self.client.futures_get_order, symbol=symbol, orderId=actual_oid_int)
                     if isinstance(real_ord, dict):
                         st_r = str(real_ord.get('status', '')).upper()
                         if st_r in NON_TERMINAL_ORDER_STATUSES:
