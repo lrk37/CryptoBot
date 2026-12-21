@@ -227,10 +227,18 @@ class ScannerEngine:
 
         if self.risk_mgr.is_loss_halted():
             halt_until = getattr(self.risk_mgr, '_loss_halt_until', 0)
+            res_str = ""
+            if halt_until and halt_until > time.time():
+                if hasattr(self.notifier, '_format_ts'):
+                    res_str = f" Resumes at {self.notifier._format_ts(halt_until)}."
+                else:
+                    rem_m = max(1, int((halt_until - time.time() + 59) // 60))
+                    res_str = f" Resumes in ~{rem_m}m."
+            # Alert once per halt window (instead of repeating every hour) with exact resume timestamp.
             self._alert_throttled(
                 f"loss_halt:{int(halt_until)}",
-                f"⏸️ Consecutive loss halt active ({getattr(self.risk_mgr, 'consecutive_losses', 0)} consecutive losses); scanning paused.",
-                min_interval=3600.0,
+                f"⏸️ Consecutive loss halt active ({getattr(self.risk_mgr, 'consecutive_losses', 0)} consecutive losses); scanning paused.{res_str}",
+                min_interval=86400.0,
             )
             return
 
@@ -2080,7 +2088,7 @@ def main():
         pos_qty = {s: risk_mgr.get_position(s).quantity for s in pos_syms if risk_mgr.get_position(s)}
         cur_eq = connector.get_portfolio_value(symbols=pos_syms, quantities=pos_qty)
         risk_mgr.reset_circuit_breaker(cur_eq if cur_eq > 0 else None)
-        log.info(f"[CIRCUIT BREAKER RESET] Baselines reset to current equity (${cur_eq:.2f} USDT). Exiting.")
+        log.info(f"[CIRCUIT BREAKER RESET] Baselines reset to current equity (${cur_eq:.2f} USDT); consecutive losses and active halt cleared. Exiting.")
         return
 
     notifier = TelegramNotifier(cfg)

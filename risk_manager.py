@@ -879,10 +879,12 @@ class RiskManager:
             return self._save_positions()
 
     def reset_circuit_breaker(self, new_baseline: Optional[float] = None) -> bool:
-        """Reset peak & daily equity baselines (e.g. after a manual withdrawal) and clear active halt."""
+        """Reset peak & daily equity baselines, clear active halt, and clear manual consecutive-loss pause."""
         with self._lock:
             self._halted = False
             self._last_halt_reason = ""
+            self._consecutive_losses = 0
+            self._loss_halt_until = 0.0
             self._daily_start_bal = float(new_baseline) if (new_baseline and new_baseline > 0) else None
             self._peak_balance = float(new_baseline) if (new_baseline and new_baseline > 0) else None
             self._last_checked_balance = self._daily_start_bal

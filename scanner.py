@@ -529,9 +529,12 @@ class MarketScanner:
                 if vol_24h < min_fs_vol:
                     return None
 
-            # Fast zero-extra-HTTP cached funding pre-check (eliminates ~98% of coins before fetching 1h candles)
+            # Use finalized/settled fundingRate (1:1 parity with backtest.py) so noisy live predicted
+            # spikes right after a settlement boundary (e.g. ATOMUSDT 2026-12-21 01:00 UTC) never fire.
             fund_pct = None
-            if hasattr(self.exchange, 'get_funding_8h_equiv_cached'):
+            if hasattr(self.exchange, 'get_settled_funding_8h_equiv_cached'):
+                fund_pct = self.exchange.get_settled_funding_8h_equiv_cached(symbol)
+            elif hasattr(self.exchange, 'get_funding_8h_equiv_cached'):
                 fund_pct = self.exchange.get_funding_8h_equiv_cached(symbol)
             elif hasattr(self.exchange, 'get_futures_sentiment'):
                 f_sent = self.exchange.get_futures_sentiment(symbol, period='1h')

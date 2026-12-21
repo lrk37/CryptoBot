@@ -4400,6 +4400,126 @@ class TestHardeningRegressionSuite(InTempDir):
         self.assertAlmostEqual(aud_grp["trade_stats"]["net_pnl_usdt"], 0.60, places=2)
         self.assertTrue(exp_mod.run_gate_0())
 
+    def test_dec22_settled_funding_parity_and_halt_alert_fixes(self):
+        """Regression tests for ATOMUSDT Dec 21 findings: settled fundingRate parity, once-per-halt alert, and reset clearing."""
+        import unittest.mock
+        import exchange as ex_mod
+        import bot as bot_mod
+        from scanner import MarketScanner
+        from risk_manager import RiskManager
+
+        cfg = make_cfg(
+            TRADING_MARKET="futures",
+            FUTURES_LEVERAGE=3,
+            ENABLE_FUNDING_SQUEEZE_ENGINE=True,
+            FUNDING_SQUEEZE_MAJORS_ONLY=True,
+            FUNDING_SQUEEZE_ENABLE_SHORT=False,
+            FUNDING_SQUEEZE_LONG_MAX_PCT=-0.030,
+            FUNDING_SQUEEZE_LONG_MAX_RSI=32.0,
+            FUNDING_SQUEEZE_MAX_ATR_PCT=2.5,
+            MIN_SL_ATR_RATIO=1.8,
+            MAX_TOTAL_DRAWDOWN_PCT=22.0,
+            MAX_CONSECUTIVE_LOSSES=2,
+            CONSECUTIVE_LOSS_COOLDOWN_SEC=14400,
+        )
+
+        # 1. exchange.get_settled_funding_8h_equiv_cached uses /fapi/v1/fundingRate, normalizes 4h vs 8h, caches, and fails closed
+        fc = FakeClient()
+        fc.futures_get_position_mode = lambda: {"dualSidePosition": False}
+        fc.futures_get_multi_assets_mode = lambda: {"multiAssetsMargin": False}
+        fc.futures_exchange_info = lambda: {"symbols": []}
+        with unittest.mock.patch.object(ex_mod, "Client", return_value=fc):
+            fconn = ex_mod.create_connector(cfg)
+
+        calls = []
+        fail_mode = {"on": False}
+        now_ms = int(time.time() * 1000)
+
+        def _fake_get(url, params=None, timeout=4.0):
+            calls.append((url, params))
+            if fail_mode["on"]:
+                return types.SimpleNamespace(status_code=500, json=lambda: {})
+            if url.endswith("/fundingInfo"):
+                return types.SimpleNamespace(status_code=200, json=lambda: [
+                    {"symbol": "ATOMUSDT", "fundingIntervalHours": 8},
+                    {"symbol": "FFUSDT", "fundingIntervalHours": 4},
+                ])
+            if url.endswith("/fundingRate"):
+                sym = (params or {}).get("symbol")
+                if sym == "ATOMUSDT":
+                    return types.SimpleNamespace(status_code=200, json=lambda: [
+                        {"symbol": "ATOMUSDT", "fundingTime": now_ms - 3600_000, "fundingRate": "-0.00018400"}
+                    ])
+                if sym == "FFUSDT":
+                    return types.SimpleNamespace(status_code=200, json=lambda: [
+                        {"symbol": "FFUSDT", "fundingTime": now_ms - 1800_000, "fundingRate": "-0.00020000"}
+                    ])
+            raise AssertionError(f"Unexpected endpoint called (must NOT fall back to premiumIndex): {url}")
+
+        fconn._fapi_session.get = _fake_get
+        self.assertAlmostEqual(fconn.get_settled_funding_8h_equiv_cached("ATOMUSDT"), -0.0184, places=4)
+        self.assertAlmostEqual(fconn.get_settled_funding_8h_equiv_cached("FFUSDT"), -0.0400, places=4)  # 4h -> 8h equiv (2x)
+        # Cached hit does not trigger extra HTTP calls within the settlement window
+        n_before = len(calls)
+        self.assertAlmostEqual(fconn.get_settled_funding_8h_equiv_cached("ATOMUSDT"), -0.0184, places=4)
+        self.assertEqual(len(calls), n_before)
+        # Fail-closed on API failure (returns None, never falls back to premiumIndex)
+        fail_mode["on"] = True
+        self.assertIsNone(fconn.get_settled_funding_8h_equiv_cached("SOLUSDT"))
+
+        # 2. Scanner prefers settled funding (-0.0184%) over noisy predicted funding (-0.033%) -> blocks false ATOMUSDT entry
+        idx_1h = pd.date_range("2026-12-19", periods=60, freq="1h", tz="UTC")
+        base_px = np.linspace(100.0, 96.0, 60)
+        df_dip = pd.DataFrame({
+            "open": base_px, "high": base_px + 0.8, "low": base_px - 0.8,
+            "close": base_px, "volume": np.full(60, 500.0), "quote_vol": base_px * 500.0,
+        }, index=idx_1h)
+        df_dip.iloc[-2, df_dip.columns.get_loc("close")] = 89.0
+        df_dip.iloc[-2, df_dip.columns.get_loc("low")] = 88.5
+        df_dip.iloc[-1, df_dip.columns.get_loc("close")] = 89.1
+        df_dip.iloc[-1, df_dip.columns.get_loc("high")] = 89.3
+        df_dip.iloc[-1, df_dip.columns.get_loc("low")] = 88.9
+        ex_parity = types.SimpleNamespace(
+            get_settled_funding_8h_equiv_cached=lambda s: -0.0184,   # finalized settled (NOT crowded)
+            get_funding_8h_equiv_cached=lambda s: -0.0330,           # noisy live predicted spike!
+            get_candles=lambda *a, **k: df_dip,
+            get_listing_age_days=lambda s, min_days=60: 200,
+            get_spread_pct=lambda s: 0.04,
+            get_orderbook_imbalance=lambda s, depth=10: 1.3,
+        )
+        sc_p = MarketScanner(ex_parity, cfg)
+        self.assertIsNone(sc_p._analyze_funding_squeeze_1h("ATOMUSDT", direction="both", btc_regime="BEARISH"))
+        # Genuine settled extreme (-0.036%) STILL fires
+        ex_parity.get_settled_funding_8h_equiv_cached = lambda s: -0.0360
+        fs_ok = sc_p._analyze_funding_squeeze_1h("ATOMUSDT", direction="both", btc_regime="BEARISH")
+        self.assertIsNotNone(fs_ok)
+        self.assertEqual(fs_ok.side, "LONG")
+
+        # 3. Once-per-halt Telegram alert with resume timestamp (no hourly spam across a 4h cooldown)
+        rm_h = RiskManager(cfg)
+        rm_h._consecutive_losses = 4
+        rm_h._loss_halt_until = time.time() + 14400
+        nt_h = FakeNotifier()
+        nt_h.alerts = []
+        nt_h.alert = lambda msg: nt_h.alerts.append(msg)
+        nt_h._format_ts = lambda ts: "2026-12-21 18:01:36 (UTC+1)"
+        ex_h = types.SimpleNamespace(is_futures=True, get_usdt_balance=lambda: 58.5, get_portfolio_value=lambda **k: 58.5)
+        with unittest.mock.patch.object(bot_mod, "cfg", cfg):
+            eng_h = bot_mod.ScannerEngine(ex_h, rm_h, nt_h)
+            eng_h._scan_tick()
+            # Simulate 65m later inside the exact same halt window
+            eng_h._last_alerts[f"loss_halt:{int(rm_h._loss_halt_until)}"] -= 3900.0
+            eng_h._scan_tick()
+        self.assertEqual(len(nt_h.alerts), 1)
+        self.assertIn("Resumes at 2026-12-21 18:01:36 (UTC+1)", nt_h.alerts[0])
+
+        # 4. Manual reset_circuit_breaker clears consecutive_losses & loss_halt_until while preserving fill dedup IDs
+        rm_h._applied_loss_fill_ids = ["OCO:1:2"]
+        rm_h.reset_circuit_breaker(58.5)
+        self.assertEqual(rm_h.consecutive_losses, 0)
+        self.assertFalse(rm_h.is_loss_halted())
+        self.assertEqual(rm_h._applied_loss_fill_ids, ["OCO:1:2"])
+
 
 if __name__ == "__main__":
     unittest.main()

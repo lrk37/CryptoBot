@@ -120,6 +120,7 @@ class BinanceConnector:
         self._listing_age_cache: Dict[str, tuple] = {}
         self._funding_cache: Dict[str, float] = {}
         self._funding_cache_time: float = 0.0
+        self._settled_funding_cache: Dict[str, tuple] = {}
         self._funding_interval_cache: Dict[str, int] = {}
         self._funding_interval_cache_time: float = 0.0
         self._oi_cache: Dict[tuple, tuple] = {}
@@ -474,37 +475,88 @@ class BinanceConnector:
         with self._fapi_lock:
             return int(getattr(self, '_funding_interval_cache', {}).get(symbol, 8) or 8)
 
+    def _ensure_funding_intervals(self, now: float = None):
+        """Refresh shared 15m fundingInfo cache mapping symbol -> fundingIntervalHours."""
+        now_t = time.time() if now is None else now
+        with self._fapi_lock:
+            need_intervals = (
+                (now_t - getattr(self, '_funding_interval_cache_time', 0.0)) > 900.0
+                or not getattr(self, '_funding_interval_cache', None)
+            )
+        if not need_intervals:
+            return
+        try:
+            r_fi = self._fapi_session.get('https://fapi.binance.com/fapi/v1/fundingInfo', timeout=4.0)
+            if r_fi.status_code == 200:
+                fi_rows = r_fi.json()
+                if isinstance(fi_rows, list):
+                    iv_map = {}
+                    for row in fi_rows:
+                        s_name = row.get('symbol')
+                        iv_h = row.get('fundingIntervalHours')
+                        if s_name and iv_h:
+                            try:
+                                iv_int = int(iv_h)
+                                if iv_int > 0:
+                                    iv_map[s_name] = iv_int
+                            except (TypeError, ValueError):
+                                pass
+                    with self._fapi_lock:
+                        self._funding_interval_cache = iv_map
+                        self._funding_interval_cache_time = now_t
+        except Exception as e:
+            log.warning(f"[FUTURES] Public fundingInfo refresh failed (intervals may default to 8h): {e}")
+
+    def get_settled_funding_8h_equiv_cached(self, symbol: str) -> Optional[float]:
+        """Return latest FINALIZED/SETTLED 8h-normalized funding rate (%) from `/fapi/v1/fundingRate`.
+
+        Unlike `/fapi/v1/premiumIndex` (whose `lastFundingRate` live-ticks continuously as a noisy
+        in-progress average and can spike briefly right after settlement), `/fapi/v1/fundingRate`
+        returns the exact finalized settled rate used by `backtest.py` (fails closed with None).
+        """
+        now = time.time()
+        now_ms = int(now * 1000)
+        self._ensure_funding_intervals(now)
+        with self._fapi_lock:
+            iv_h = int(getattr(self, '_funding_interval_cache', {}).get(symbol, 8) or 8)
+            if not hasattr(self, '_settled_funding_cache'):
+                self._settled_funding_cache = {}
+            cached = self._settled_funding_cache.get(symbol)
+            if cached is not None:
+                raw_pct, ft_ms, fetched_at = cached
+                next_settle_ms = (ft_ms + iv_h * 3600_000) if ft_ms > 0 else 0
+                if next_settle_ms > 0 and now_ms < next_settle_ms - 5_000:
+                    if (now - fetched_at) < 900.0:
+                        return raw_pct * (8.0 / max(1, iv_h))
+                elif (now - fetched_at) < 60.0:
+                    return raw_pct * (8.0 / max(1, iv_h))
+
+        try:
+            resp = self._fapi_session.get(
+                'https://fapi.binance.com/fapi/v1/fundingRate',
+                params={'symbol': symbol, 'limit': 1},
+                timeout=4.0,
+            )
+            if resp.status_code == 200:
+                rows = resp.json()
+                if isinstance(rows, list) and rows:
+                    latest = rows[-1]
+                    if 'fundingRate' in latest:
+                        raw_pct = float(latest['fundingRate']) * 100.0
+                        ft_ms = int(latest.get('fundingTime') or 0)
+                        with self._fapi_lock:
+                            self._settled_funding_cache[symbol] = (raw_pct, ft_ms, now)
+                        return raw_pct * (8.0 / max(1, iv_h))
+        except Exception as e:
+            log.warning(f"[FUTURES] Settled fundingRate lookup failed for {symbol}: {e}")
+        return None
+
     def get_funding_8h_equiv_cached(self, symbol: str) -> Optional[float]:
         """Fast 8h-normalized funding rate (%) lookup backed by shared 5m premiumIndex + 15m fundingInfo cache."""
         now = time.time()
         with self._fapi_lock:
             need_funding = (now - self._funding_cache_time) > 300.0 or not self._funding_cache
-            need_intervals = (
-                (now - getattr(self, '_funding_interval_cache_time', 0.0)) > 900.0
-                or not getattr(self, '_funding_interval_cache', None)
-            )
-        if need_intervals:
-            try:
-                r_fi = self._fapi_session.get('https://fapi.binance.com/fapi/v1/fundingInfo', timeout=4.0)
-                if r_fi.status_code == 200:
-                    fi_rows = r_fi.json()
-                    if isinstance(fi_rows, list):
-                        iv_map = {}
-                        for row in fi_rows:
-                            s_name = row.get('symbol')
-                            iv_h = row.get('fundingIntervalHours')
-                            if s_name and iv_h:
-                                try:
-                                    iv_int = int(iv_h)
-                                    if iv_int > 0:
-                                        iv_map[s_name] = iv_int
-                                except (TypeError, ValueError):
-                                    pass
-                        with self._fapi_lock:
-                            self._funding_interval_cache = iv_map
-                            self._funding_interval_cache_time = now
-            except Exception as e:
-                log.warning(f"[FUTURES] Public fundingInfo refresh failed (intervals may default to 8h): {e}")
+        self._ensure_funding_intervals(now)
 
         if need_funding:
             try:
@@ -1595,6 +1647,7 @@ class BinanceFuturesConnector(BinanceConnector):
         self._listing_age_cache: Dict[str, tuple] = {}
         self._funding_cache: Dict[str, float] = {}
         self._funding_cache_time: float = 0.0
+        self._settled_funding_cache: Dict[str, tuple] = {}
         self._funding_interval_cache: Dict[str, int] = {}
         self._funding_interval_cache_time: float = 0.0
         self._oi_cache: Dict[tuple, tuple] = {}
