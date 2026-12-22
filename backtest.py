@@ -240,9 +240,10 @@ class StrategyBacktester:
 
         df_4h_cta = None
         if self.enable_cta_trend and isinstance(df.index, pd.DatetimeIndex):
-            d4 = df.resample('4h').agg({
-                'open': 'first', 'high': 'max', 'low': 'min', 'close': 'last', 'volume': 'sum'
-            }).dropna()
+            agg_4h = {'open': 'first', 'high': 'max', 'low': 'min', 'close': 'last', 'volume': 'sum'}
+            if 'tb_base' in df.columns:
+                agg_4h['tb_base'] = 'sum'
+            d4 = df.resample('4h').agg(agg_4h).dropna()
             donch_b = int(getattr(cfg, 'CTA_DONCHIAN_BARS', 120) or 120)
             if len(d4) >= max(205, donch_b + 5):
                 c4, h4, l4 = d4['close'], d4['high'], d4['low']
@@ -256,6 +257,8 @@ class StrategyBacktester:
                 d4['ema200'] = c4.ewm(span=200, adjust=False).mean()
                 d4['hi_chan'] = h4.shift(1).rolling(donch_b).max()
                 d4['lo_chan'] = l4.shift(1).rolling(donch_b).min()
+                if 'tb_base' in d4.columns:
+                    d4['tbr4'] = (d4['tb_base'] / d4['volume'].replace(0, np.nan)).fillna(0.5)
                 # Shift 4h open_time by +4h so bar at HH+4:00 evaluates only completed 4h candle
                 d4.index = d4.index + pd.Timedelta(hours=4)
                 df_4h_cta = d4
@@ -847,12 +850,14 @@ class StrategyBacktester:
                         spot_ok = self.is_futures or (not getattr(cfg, 'CTA_SPOT_MAJORS_ONLY', True)) or (symbol in majors)
                         fut_ok = (not self.is_futures) or (not getattr(cfg, 'CTA_FUTURES_MAJORS_ONLY', True)) or (not fut_majors) or (symbol in fut_majors)
                         if fut_ok and not np.isnan(fc4) and not np.isnan(atr4_v) and atr4_v > 0 and c4_v > 0 and (atr4_v / c4_v * 100.0) >= min_cta_atr and not np.isnan(r4['hi_chan']):
+                            req_tbr = self.is_futures and bool(getattr(cfg, 'CTA_REQUIRE_TAKER_BUY_CONFIRM', False)) and ('tbr4' in df_4h_cta.columns)
+                            tbr_v = float(r4['tbr4']) if req_tbr else 0.5
                             if spot_ok and (not self.is_futures or self.direction in ('long_only', 'both')):
-                                if (btc_bull_aligned is None or is_btc_bull) and fc4 >= min_fc and c4_v > float(r4['hi_chan']) and c4_v > float(r4['ema200']):
+                                if (btc_bull_aligned is None or is_btc_bull) and fc4 >= min_fc and c4_v > float(r4['hi_chan']) and c4_v > float(r4['ema200']) and ((not req_tbr) or tbr_v >= 0.50):
                                     best_candidates.append((90.0 + min(abs(fc4), 6.0), 'LONG', 'cta_trend', atr4_v, '4h'))
                             if self.is_futures and self.direction in ('short_only', 'both'):
                                 fund_now = 0.0 if fund_ffill is None else float(fund_ffill.iloc[i-1])
-                                if (btc_bull_aligned is None or not is_btc_bull) and fc4 <= -min_fc and c4_v < float(r4['lo_chan']) and c4_v < float(r4['ema200']) and fund_now >= -0.025:
+                                if (btc_bull_aligned is None or not is_btc_bull) and fc4 <= -min_fc and c4_v < float(r4['lo_chan']) and c4_v < float(r4['ema200']) and fund_now >= -0.025 and ((not req_tbr) or tbr_v <= 0.50):
                                     best_candidates.append((90.0 + min(abs(fc4), 6.0), 'SHORT', 'cta_trend', atr4_v, '4h'))
 
                     if not best_candidates:

@@ -448,10 +448,22 @@ class ScannerEngine:
                 pass
         return self.exchange.market_sell(symbol, sell_qty)
 
-    def _call_exit_order(self, symbol: str, sell_qty: float, side: str = 'LONG', client_oid: str = None):
+    def _call_exit_order(
+        self, symbol: str, sell_qty: float, side: str = 'LONG',
+        client_oid: str = None, urgent: bool = True, on_oid_update=None,
+    ):
         side_norm = str(side or 'LONG').upper()
-        if self._is_futures() and hasattr(self.exchange, 'close_position_market'):
-            return self.exchange.close_position_market(symbol, sell_qty, side=side_norm, client_oid=client_oid)
+        if self._is_futures():
+            if (
+                (not urgent)
+                and getattr(cfg, 'USE_MAKER_NONURGENT_EXITS', False)
+                and hasattr(self.exchange, 'close_position_maker_with_fallback')
+            ):
+                return self.exchange.close_position_maker_with_fallback(
+                    symbol, sell_qty, side=side_norm, client_oid=client_oid, on_oid_update=on_oid_update
+                )
+            if hasattr(self.exchange, 'close_position_market'):
+                return self.exchange.close_position_market(symbol, sell_qty, side=side_norm, client_oid=client_oid)
         return self._call_market_sell(symbol, sell_qty, client_oid=client_oid)
 
     def _create_protective_order(self, symbol: str, qty: float, tp: float, sl: float, side: str = 'LONG'):
@@ -1923,7 +1935,22 @@ class ScannerEngine:
                 self.risk_mgr.complete_exit(symbol)
                 return
 
-            order = self._call_exit_order(symbol, sell_qty, side=pos_side, client_oid=sell_oid)
+            is_urgent_exit = ('STOP_LOSS' in str(reason or '').upper()) or ('LIQUID' in str(reason or '').upper())
+
+            def _rotate_sell_oid(new_oid: str) -> bool:
+                nonlocal sell_oid
+                pos.details['pending_sell_client_oid'] = new_oid
+                pos.details['pending_sell_reason'] = reason
+                pos.details['pending_sell_qty'] = sell_qty
+                if self.risk_mgr.persist_positions():
+                    sell_oid = new_oid
+                    return True
+                return False
+
+            order = self._call_exit_order(
+                symbol, sell_qty, side=pos_side, client_oid=sell_oid,
+                urgent=is_urgent_exit, on_oid_update=_rotate_sell_oid if sell_oid else None,
+            )
 
             if not order:
                 if (

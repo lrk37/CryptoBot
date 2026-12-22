@@ -41,6 +41,7 @@ class ScanResult:
     vol_score: float = 0.0
     breakout_score: float = 0.0
     ob_score: float = 0.0
+    rs_30d: float = 0.0
     candidate_type: str = "standard"
     timeframe: str = "15m"
     side: str = "LONG"
@@ -54,6 +55,8 @@ class MarketScanner:
         self._btc_regime_cache = None
         self._btc_cache_time = 0
         self._btc_cache_hour = -1
+        self._btc_rs_cache = None
+        self._btc_rs_cache_time = 0.0
         self._scan_kline_cache = threading.local()
 
     def check_btc_regime(self) -> str:
@@ -192,11 +195,23 @@ class MarketScanner:
                 if res and res.score >= min_score_cfg:
                     results.append(res)
 
-        # Rank by score first, breaking ties by volatility-normalized stretch/forecast Z-score (avoids sluggish mega-cap crowding)
-        results.sort(
-            key=lambda x: (round(float(x.score), 4), float(getattr(x, 'breakout_atr_ratio', 0.0) or 0.0)),
-            reverse=True,
-        )
+        # Rank by 4h CTA priority + 30d Relative Strength vs BTC when enabled (Upgrade C: 6Y DD -11.2%, Return 2.2x)
+        is_fut = str(getattr(self.cfg, 'TRADING_MARKET', 'spot') or 'spot').lower() == 'futures'
+        if is_fut and getattr(self.cfg, 'ENABLE_RS30_RANKING', False):
+            results.sort(
+                key=lambda x: (
+                    1 if getattr(x, 'candidate_type', '') == 'cta_trend' else 0,
+                    round(float(getattr(x, 'rs_30d', 0.0) or 0.0), 6),
+                    round(float(x.score), 4),
+                    float(getattr(x, 'breakout_atr_ratio', 0.0) or 0.0),
+                ),
+                reverse=True,
+            )
+        else:
+            results.sort(
+                key=lambda x: (round(float(x.score), 4), float(getattr(x, 'breakout_atr_ratio', 0.0) or 0.0)),
+                reverse=True,
+            )
         top_n = getattr(self.cfg, 'SCANNER_TOP_N', 5)
         final_results = results[:top_n]
 
@@ -223,6 +238,29 @@ class MarketScanner:
             return True
         max_4h_age = max(base_max_age, 2700.0)
         return (time.time() % 14400.0) <= max_4h_age
+
+    def _get_btc_30d_return(self) -> Optional[float]:
+        """Return closed-candle 30-day BTC return (cached 1h) for causal cross-sectional RS30 ranking."""
+        now = time.time()
+        if self._btc_rs_cache is not None and (now - self._btc_rs_cache_time) < 3600.0:
+            return self._btc_rs_cache
+        try:
+            df_b = self.exchange.get_candles('BTCUSDT', interval='1d', limit=36)
+            if df_b is None or len(df_b) < 32:
+                return None
+            closed_b = df_b.iloc[:-1] if len(df_b) >= 2 else df_b
+            if len(closed_b) < 31:
+                return None
+            c_now = float(closed_b['close'].iloc[-1])
+            c_30 = float(closed_b['close'].iloc[-31])
+            if c_30 > 0:
+                ret = (c_now - c_30) / c_30
+                self._btc_rs_cache = ret
+                self._btc_rs_cache_time = now
+                return ret
+        except Exception as e:
+            log.debug(f"[SCANNER RS30] BTC 30d lookup skipped: {e}")
+        return None
 
     def _get_candles_cached(self, symbol: str, interval: str, limit: int, cache: Optional[dict] = None):
         """Fetch candles using a per-symbol scan cache so 1h klines are never requested 3x in one scan."""
@@ -308,6 +346,24 @@ class MarketScanner:
             if t_side is None:
                 return None
 
+            # Upgrade C: Free 4h taker-buy order-flow confirmation (column 9 of klines; 6Y IS & OOS verified!)
+            tbr_val = None
+            if (
+                is_futures
+                and getattr(self.cfg, 'CTA_REQUIRE_TAKER_BUY_CONFIRM', False)
+                and 'tb_base' in df_closed.columns
+            ):
+                v_last = float(vol.iloc[-1])
+                tb_last = float(df_closed['tb_base'].iloc[-1])
+                if v_last > 0 and not np.isnan(tb_last):
+                    tbr_val = tb_last / v_last
+                    if t_side == 'LONG' and tbr_val < 0.50:
+                        log.debug(f"[SCANNER CTA 4H] {symbol} LONG skipped - weak taker buy ratio ({tbr_val:.3f} < 0.50)")
+                        return None
+                    if t_side == 'SHORT' and tbr_val > 0.50:
+                        log.debug(f"[SCANNER CTA 4H] {symbol} SHORT skipped - weak taker sell ratio ({tbr_val:.3f} > 0.50)")
+                        return None
+
             # Forming-bar chase / reversal guard
             curr_px = float(df['close'].iloc[-1])
             if t_side == 'LONG' and (curr_px > last_close * 1.015 or curr_px < last_close * 0.990):
@@ -359,16 +415,27 @@ class MarketScanner:
             adx_val = float(dx.ewm(alpha=1 / 14, adjust=False).mean().fillna(0.0).iloc[-1])
             is_aplus = bool(abs(forecast) >= 1.6 and vol_ratio >= 1.5 and adx_val >= 25.0)
 
-            # 4h CTA scores 90..96 so Tier-1 multi-day trends ALWAYS outrank 1h mean-reversion signals (matching 2Y backtest)
+            # 30-day directional Relative Strength vs BTC (strongest longs / weakest shorts)
+            rs_30d = 0.0
+            if is_futures and getattr(self.cfg, 'ENABLE_RS30_RANKING', False) and symbol != 'BTCUSDT' and len(close) >= 182:
+                btc_ret = self._get_btc_30d_return()
+                c_30 = float(close.iloc[-181])
+                if btc_ret is not None and c_30 > 0:
+                    coin_ret = (last_close - c_30) / c_30
+                    rs_30d = (coin_ret - btc_ret) if t_side == 'LONG' else -(coin_ret - btc_ret)
+
+            # 4h CTA scores 90..96 so Tier-1 multi-day trends ALWAYS outrank 1h mean-reversion signals (matching 2Y/6Y backtests)
             score = round(90.0 + min(abs(forecast), 6.0), 2)
             label = "20d Donchian breakout" if t_side == 'LONG' else "20d Donchian breakdown"
             aplus_tag = " [A+]" if is_aplus else ""
+            rs_tag = f", RS30={rs_30d * 100:+.1f}%" if (is_futures and getattr(self.cfg, 'ENABLE_RS30_RANKING', False)) else ""
+            tbr_tag = f", TBR={tbr_val:.2f}" if tbr_val is not None else ""
             return ScanResult(
                 symbol=symbol,
                 score=score,
                 raw_score=score,
                 pump_penalty=0.0,
-                reason=f"CTA 4h Trend {t_side}{aplus_tag} ({label}, Forecast={forecast:+.2f}, ADX={adx_val:.0f}, Vol={vol_ratio:.1f}x)",
+                reason=f"CTA 4h Trend {t_side}{aplus_tag} ({label}, Forecast={forecast:+.2f}, ADX={adx_val:.0f}, Vol={vol_ratio:.1f}x{rs_tag}{tbr_tag})",
                 close_price=curr_px,
                 rsi=rsi_val,
                 volume_ratio=vol_ratio,
@@ -382,6 +449,7 @@ class MarketScanner:
                 vol_score=26.0,
                 breakout_score=round(min(abs(forecast), 6.0), 2),
                 ob_score=0.0,
+                rs_30d=round(rs_30d, 6),
                 candidate_type="cta_trend",
                 timeframe=tf,
                 side=t_side,
@@ -654,6 +722,17 @@ class MarketScanner:
                 return None
             if fs_side == 'SHORT' and not (last_close >= bb_up and rsi >= min_short_rsi):
                 return None
+
+            # Upgrade C: Block crowded 24h OI buildup (> +5%) on 1h FS LONG (6Y Data Lab: PF 0.66 poison bucket)
+            max_oi_24h = float(getattr(self.cfg, 'FUNDING_SQUEEZE_MAX_OI_24H_PCT', 5.0) or 0.0)
+            if fs_side == 'LONG' and max_oi_24h > 0 and hasattr(self.exchange, 'get_oi_change_24h_pct'):
+                try:
+                    oi_24h = self.exchange.get_oi_change_24h_pct(symbol)
+                    if oi_24h is not None and oi_24h > max_oi_24h:
+                        log.info(f"[SCANNER FS] {symbol} skipped - crowded 24h OI buildup ({oi_24h:+.1f}% > +{max_oi_24h:.1f}%)")
+                        return None
+                except Exception:
+                    pass
 
             # Standard live listing-age (fail-closed), spread, and orderbook wall checks
             if getattr(self.cfg, 'ENABLE_LISTING_AGE_FILTER', True):

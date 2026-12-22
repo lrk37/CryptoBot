@@ -4520,6 +4520,180 @@ class TestHardeningRegressionSuite(InTempDir):
         self.assertFalse(rm_h.is_loss_halted())
         self.assertEqual(rm_h._applied_loss_fill_ids, ["OCO:1:2"])
 
+    def test_dec22_upgrade_c_full_suite(self):
+        """End-to-end regression suite for Upgrade C (26 majors, RS30 ranking, 4h TBR flow, 24h OI guard, GTX maker exits)."""
+        import unittest.mock
+        import exchange as ex_mod
+        import bot as bot_mod
+        from scanner import MarketScanner, ScanResult
+        from risk_manager import RiskManager
+        from binance.exceptions import BinanceAPIException
+
+        class FakeResp:
+            def __init__(self, code, msg="err"):
+                self.status_code = 400
+                self.text = json.dumps({"code": code, "msg": msg})
+
+        # 1. Verify 26 liquid majors in config
+        self.assertEqual(len(real_cfg.CTA_FUTURES_MAJORS), 26)
+        for added in ("BCHUSDT", "UNIUSDT", "TRXUSDT", "ETCUSDT", "FILUSDT", "OPUSDT", "INJUSDT", "FETUSDT", "HBARUSDT"):
+            self.assertIn(added, real_cfg.CTA_FUTURES_MAJORS)
+
+        cfg = make_cfg(
+            TRADING_MARKET="futures",
+            FUTURES_LEVERAGE=3,
+            FUTURES_DIRECTION="both",
+            ENABLE_CTA_TREND_ENGINE=True,
+            CTA_FUTURES_MAJORS_ONLY=True,
+            CTA_REQUIRE_TAKER_BUY_CONFIRM=True,
+            ENABLE_RS30_RANKING=True,
+            ENABLE_FUNDING_SQUEEZE_ENGINE=True,
+            FUNDING_SQUEEZE_MAJORS_ONLY=True,
+            FUNDING_SQUEEZE_MAX_OI_24H_PCT=5.0,
+            FUNDING_SQUEEZE_MAX_ATR_PCT=2.5,
+            MIN_SL_ATR_RATIO=1.8,
+            USE_MAKER_NONURGENT_EXITS=True,
+            MAKER_EXIT_WAIT_SEC=1.0,
+        )
+
+        # 2. 4h CTA taker-buy ratio confirmation (tb_base / volume >= 0.50 LONG) + RS30 calculation
+        n = 260
+        idx_4h = pd.date_range("2026-09-01", periods=n, freq="4h", tz="UTC")
+        closes_4h = np.concatenate([np.full(180, 100.0), np.linspace(100.5, 130.0, 78), [138.0, 138.5]])
+        vols_4h = np.full(n, 1000.0)
+        tb_weak = np.full(n, 420.0)    # 0.42 < 0.50 -> weak buying on breakout!
+        tb_strong = np.full(n, 620.0)  # 0.62 >= 0.50 -> real buyer aggression!
+        df_weak = pd.DataFrame({
+            "open": closes_4h - 1.0, "high": closes_4h + 2.0, "low": closes_4h - 2.0,
+            "close": closes_4h, "volume": vols_4h, "quote_vol": closes_4h * vols_4h, "tb_base": tb_weak,
+        }, index=idx_4h)
+        df_strong = df_weak.copy()
+        df_strong["tb_base"] = tb_strong
+        idx_1d = pd.date_range("2026-10-01", periods=40, freq="1D", tz="UTC")
+        df_btc_1d = pd.DataFrame({
+            "open": np.linspace(100.0, 110.0, 40), "high": np.linspace(101.0, 111.0, 40),
+            "low": np.linspace(99.0, 109.0, 40), "close": np.linspace(100.0, 110.0, 40),
+            "volume": np.full(40, 1000.0),
+        }, index=idx_1d)
+        ex_cta = types.SimpleNamespace(
+            get_candles=lambda sym, interval="4h", limit=500: (df_btc_1d if interval == "1d" else (df_weak if sym == "FILUSDT" else df_strong)),
+            get_listing_age_days=lambda *a, **k: 200,
+            get_spread_pct=lambda s: 0.03,
+        )
+        sc_cta = MarketScanner(ex_cta, cfg)
+        self.assertIsNone(sc_cta._analyze_cta_trend_4h("FILUSDT", is_futures=True, direction="both"))
+        res_sol = sc_cta._analyze_cta_trend_4h("SOLUSDT", is_futures=True, direction="both")
+        self.assertIsNotNone(res_sol)
+        self.assertGreater(res_sol.rs_30d, 0.20)  # +38% coin vs ~+8% BTC -> strong positive RS30!
+        self.assertIn("RS30=", res_sol.reason)
+        self.assertIn("TBR=0.62", res_sol.reason)
+
+        # 3. scan_market RS30 ranking puts stronger RS30 CTA ahead of higher raw-score CTA & always ahead of FS
+        sc_rk = MarketScanner(types.SimpleNamespace(
+            get_all_usdt_symbols=lambda: ["SOLUSDT", "DOTUSDT", "ATOMUSDT"],
+            get_24h_tickers=lambda: {
+                "SOLUSDT": {"quoteVolume": "100000000"},
+                "DOTUSDT": {"quoteVolume": "100000000"},
+                "ATOMUSDT": {"quoteVolume": "100000000"},
+            },
+        ), cfg)
+        def _fake_analyze(sym, btc_regime=None):
+            if sym == "DOTUSDT":
+                return ScanResult(symbol="DOTUSDT", score=95.0, raw_score=95.0, pump_penalty=0.0, reason="CTA", close_price=5.0, rsi=60.0, volume_ratio=2.0, pct_change_24h=3.0, atr=0.1, breakout_atr_ratio=3.0, bid_ask_ratio=1.0, last_closed_time=int(time.time()), candidate_type="cta_trend", timeframe="4h", side="LONG", rs_30d=0.05)
+            if sym == "SOLUSDT":
+                return ScanResult(symbol="SOLUSDT", score=91.0, raw_score=91.0, pump_penalty=0.0, reason="CTA", close_price=150.0, rsi=60.0, volume_ratio=2.0, pct_change_24h=5.0, atr=3.0, breakout_atr_ratio=1.5, bid_ask_ratio=1.0, last_closed_time=int(time.time()), candidate_type="cta_trend", timeframe="4h", side="LONG", rs_30d=0.28)
+            return ScanResult(symbol="ATOMUSDT", score=86.0, raw_score=86.0, pump_penalty=0.0, reason="FS", close_price=2.0, rsi=25.0, volume_ratio=2.0, pct_change_24h=-5.0, atr=0.03, breakout_atr_ratio=2.0, bid_ask_ratio=1.2, last_closed_time=int(time.time()), candidate_type="funding_squeeze", timeframe="1h", side="LONG", rs_30d=0.90)
+        sc_rk._analyze_symbol = _fake_analyze
+        ranked = sc_rk.scan_market(btc_regime="BULLISH")
+        self.assertEqual([r.symbol for r in ranked], ["SOLUSDT", "DOTUSDT", "ATOMUSDT"])
+
+        # 4. 24h OI guard: get_oi_change_24h_pct caches + blocks > +5% buildup on 1h FS LONG
+        fc = FakeClient()
+        fc.futures_get_position_mode = lambda: {"dualSidePosition": False}
+        fc.futures_get_multi_assets_mode = lambda: {"multiAssetsMargin": False}
+        fc.futures_exchange_info = lambda: {"symbols": [{
+            "symbol": "SOLUSDT", "quoteAsset": "USDT", "contractType": "PERPETUAL", "status": "TRADING",
+            "filters": [
+                {"filterType": "LOT_SIZE", "stepSize": "0.1", "minQty": "0.1"},
+                {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                {"filterType": "MIN_NOTIONAL", "notional": "5.0"},
+            ],
+        }]}
+        with unittest.mock.patch.object(ex_mod, "Client", return_value=fc):
+            fconn = ex_mod.create_connector(cfg)
+        oi_rows = [{"sumOpenInterest": "100.0"} for _ in range(25)] + [{"sumOpenInterest": "108.5"}]
+        fconn._fapi_session.get = lambda url, params=None, timeout=4.0: types.SimpleNamespace(status_code=200, json=lambda: oi_rows)
+        self.assertAlmostEqual(fconn.get_oi_change_24h_pct("SOLUSDT"), 8.5, places=2)
+
+        idx_1h = pd.date_range("2026-12-01", periods=60, freq="1h", tz="UTC")
+        base_px = np.linspace(100.0, 96.0, 60)
+        df_fs = pd.DataFrame({
+            "open": base_px, "high": base_px + 0.8, "low": base_px - 0.8,
+            "close": base_px, "volume": np.full(60, 500.0), "quote_vol": base_px * 500.0,
+        }, index=idx_1h)
+        df_fs.iloc[-2, df_fs.columns.get_loc("close")] = 89.0
+        df_fs.iloc[-2, df_fs.columns.get_loc("low")] = 88.5
+        df_fs.iloc[-1, df_fs.columns.get_loc("close")] = 89.1
+        df_fs.iloc[-1, df_fs.columns.get_loc("high")] = 89.3
+        df_fs.iloc[-1, df_fs.columns.get_loc("low")] = 88.9
+        oi_val = {"v": 8.5}
+        sc_fs = MarketScanner(types.SimpleNamespace(
+            get_settled_funding_8h_equiv_cached=lambda s: -0.045,
+            get_oi_change_24h_pct=lambda s: oi_val["v"],
+            get_candles=lambda *a, **k: df_fs,
+            get_listing_age_days=lambda s, min_days=60: 200,
+            get_spread_pct=lambda s: 0.04,
+            get_orderbook_imbalance=lambda s, depth=10: 1.3,
+        ), cfg)
+        self.assertIsNone(sc_fs._analyze_funding_squeeze_1h("SOLUSDT", direction="both", btc_regime="BEARISH"))
+        oi_val["v"] = 2.1
+        self.assertIsNotNone(sc_fs._analyze_funding_squeeze_1h("SOLUSDT", direction="both", btc_regime="BEARISH"))
+
+        # 5. Maker GTX non-urgent exit chase: fills at best_ask, falls back to MARKET on -5022, merges partial fill; STOP_LOSS stays instant MARKET
+        fc.futures_order_book = lambda **k: {"bids": [["99.90", "10"]], "asks": [["100.10", "10"]]}
+        sent_orders = []
+        mode = {"m": "maker_fill"}
+        def _fake_create(**kw):
+            sent_orders.append(kw)
+            if kw.get("timeInForce") == "GTX":
+                if mode["m"] == "maker_fill":
+                    return {"orderId": 10, "status": "FILLED", "executedQty": kw["quantity"], "avgPrice": kw["price"]}
+                if mode["m"] == "reject_5022":
+                    raise BinanceAPIException(FakeResp(-5022, "Post only rejected"), 400, FakeResp(-5022).text)
+                return {"orderId": 11, "status": "NEW", "executedQty": "0.0"}
+            return {"orderId": 12, "status": "FILLED", "executedQty": kw["quantity"], "avgPrice": "99.95"}
+        fc.futures_create_order = _fake_create
+        rotated = []
+        r1 = fconn.close_position_maker_with_fallback("SOLUSDT", 1.0, side="LONG", client_oid="cb-ex-1", on_oid_update=lambda o: rotated.append(o) or True)
+        self.assertAlmostEqual(float(r1["avgPrice"]), 100.10, places=4)
+        self.assertEqual(sent_orders[-1]["reduceOnly"], "true")
+
+        mode["m"] = "reject_5022"
+        r2 = fconn.close_position_maker_with_fallback("SOLUSDT", 1.0, side="LONG", client_oid="cb-ex-2", on_oid_update=lambda o: rotated.append(o) or True)
+        self.assertEqual(r2["orderId"], 12)
+        self.assertEqual(len(rotated), 1)
+
+        # Partial GTX fill (0.4 of 1.0) closes only remaining 0.6 at market and merges weighted avg price!
+        mode["m"] = "partial"
+        fc.futures_get_order = lambda **k: {"orderId": 11, "status": "CANCELED", "executedQty": "0.4", "avgPrice": "100.10"}
+        fc.futures_cancel_order = lambda **k: {"orderId": 11, "status": "CANCELED"}
+        r3 = fconn.close_position_maker_with_fallback("SOLUSDT", 1.0, side="LONG", client_oid="cb-ex-3", on_oid_update=lambda o: rotated.append(o) or True)
+        self.assertAlmostEqual(float(r3["executedQty"]), 1.0, places=4)
+        self.assertAlmostEqual(float(r3["avgPrice"]), 0.4 * 100.10 + 0.6 * 99.95, places=3)
+
+        # Bot routing: STOP_LOSS -> instant market; TREND_INVALIDATED -> maker GTX chase
+        exit_calls = []
+        ex_rt = types.SimpleNamespace(
+            is_futures=True,
+            close_position_market=lambda s, q, side="LONG", client_oid=None: exit_calls.append("MARKET") or {"status": "FILLED", "executedQty": str(q), "avgPrice": "100.0"},
+            close_position_maker_with_fallback=lambda s, q, side="LONG", client_oid=None, on_oid_update=None: exit_calls.append("MAKER") or {"status": "FILLED", "executedQty": str(q), "avgPrice": "100.1"},
+        )
+        with unittest.mock.patch.object(bot_mod, "cfg", cfg):
+            eng_rt = bot_mod.ScannerEngine(ex_rt, RiskManager(cfg), FakeNotifier())
+            eng_rt._call_exit_order("SOLUSDT", 1.0, side="LONG", urgent=True)
+            eng_rt._call_exit_order("SOLUSDT", 1.0, side="LONG", urgent=False)
+        self.assertEqual(exit_calls, ["MARKET", "MAKER"])
+
 
 if __name__ == "__main__":
     unittest.main()

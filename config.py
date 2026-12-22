@@ -85,9 +85,11 @@ CTA_MIN_FORECAST = float(os.getenv('CTA_MIN_FORECAST', '0.85'))
 CTA_MIN_ATR_PCT = float(os.getenv('CTA_MIN_ATR_PCT', '1.15'))  # Skip sleepy low-ATR 4h charts (<1.15% ATR/price)
 CTA_MAX_STOP_LOSS_PCT = float(os.getenv('CTA_MAX_STOP_LOSS_PCT', '12.0'))
 CTA_MAX_TP_PCT = float(os.getenv('CTA_MAX_TP_PCT', '35.0'))
-CTA_RISK_PER_TRADE_PCT = float(os.getenv('CTA_RISK_PER_TRADE_PCT', '2.5'))
-CTA_APLUS_RISK_PCT = float(os.getenv('CTA_APLUS_RISK_PCT', '3.5'))
-SCANNER_APLUS_RISK_PCT = float(os.getenv('SCANNER_APLUS_RISK_PCT', '2.5'))
+CTA_RISK_PER_TRADE_PCT = float(os.getenv('CTA_RISK_PER_TRADE_PCT', '1.8' if IS_FUTURES else '2.5'))
+CTA_APLUS_RISK_PCT = float(os.getenv('CTA_APLUS_RISK_PCT', '2.5' if IS_FUTURES else '3.5'))
+SCANNER_APLUS_RISK_PCT = float(os.getenv('SCANNER_APLUS_RISK_PCT', '2.0' if IS_FUTURES else '2.5'))
+CTA_REQUIRE_TAKER_BUY_CONFIRM = os.getenv('CTA_REQUIRE_TAKER_BUY_CONFIRM', 'True' if IS_FUTURES else 'False').lower() in ('true', '1', 't')
+ENABLE_RS30_RANKING = os.getenv('ENABLE_RS30_RANKING', 'True' if IS_FUTURES else 'False').lower() in ('true', '1', 't')
 CTA_BREAK_EVEN_TRIGGER_PCT = float(os.getenv('CTA_BREAK_EVEN_TRIGGER_PCT', '3.2'))
 CTA_MIN_BREAK_EVEN_PCT = float(os.getenv('CTA_MIN_BREAK_EVEN_PCT', '2.0'))
 CTA_ADAPTIVE_BE_ATR_MULT = float(os.getenv('CTA_ADAPTIVE_BE_ATR_MULT', '1.8'))  # ATR-adaptive BE: min(3.2%, max(2.0%, 1.8x 4h ATR%))
@@ -99,14 +101,17 @@ CTA_SPOT_MAJORS = [
     'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT',
     'LINKUSDT', 'SUIUSDT', 'AVAXUSDT', 'ADAUSDT',
 ]
-# Futures CTA universe restricted to the 17 ultra-liquid Tier-1 majors (13 2Y-validated + BNB/DOGE/AAVE/LTC)
-# Pinned in scan_market() so temporary meme-coin volume spikes never push majors out of the Top 50,
-# while blocking illiquid 4h-funding micro-caps like FFUSDT from 4h CTA trend breakdowns.
+# Futures CTA universe expanded to 26 ultra-liquid Tier-1 majors (6Y Data Lab: 2021-2026, 6/6 green years,
+# +367.8% / 28.5% MaxDD / Sharpe 0.97 on $58.85 with RS30 + TBR + 3 slots + Maker exits).
+# Pinned in scan_market() so temporary meme-coin volume spikes never push majors out of the Top N,
+# while blocking illiquid micro-caps like FFUSDT / FIGHTUSDT.
 CTA_FUTURES_MAJORS_ONLY = os.getenv('CTA_FUTURES_MAJORS_ONLY', 'True').lower() in ('true', '1', 't')
 CTA_FUTURES_MAJORS = [
     'BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'SOLUSDT', 'XRPUSDT', 'DOGEUSDT',
     'ADAUSDT', 'AVAXUSDT', 'LINKUSDT', 'AAVEUSDT', 'LTCUSDT', 'DOTUSDT',
     'NEARUSDT', 'ATOMUSDT', 'APTUSDT', 'SUIUSDT', 'ARBUSDT',
+    'BCHUSDT', 'UNIUSDT', 'TRXUSDT', 'ETCUSDT', 'FILUSDT', 'OPUSDT',
+    'INJUSDT', 'FETUSDT', 'HBARUSDT',
 ]
 
 # --- 1d. Hybrid v5C: Crash-Safe Funding-Squeeze Contrarian (Futures Only, 1h Closed Bars, Tier-1 Majors) ---
@@ -122,6 +127,7 @@ FUNDING_SQUEEZE_SHORT_MIN_RSI = float(os.getenv('FUNDING_SQUEEZE_SHORT_MIN_RSI',
 FUNDING_SQUEEZE_CRASH_GUARD_PCT = float(os.getenv('FUNDING_SQUEEZE_CRASH_GUARD_PCT', '22.0'))
 FUNDING_SQUEEZE_MIN_VOLUME_USDT = float(os.getenv('FUNDING_SQUEEZE_MIN_VOLUME_USDT', '50000000'))
 FUNDING_SQUEEZE_MAX_ATR_PCT = float(os.getenv('FUNDING_SQUEEZE_MAX_ATR_PCT', '2.5'))
+FUNDING_SQUEEZE_MAX_OI_24H_PCT = float(os.getenv('FUNDING_SQUEEZE_MAX_OI_24H_PCT', '5.0'))  # Block crowded OI buildup (6Y PF 0.66 poison)
 MIN_SL_ATR_RATIO = float(os.getenv('MIN_SL_ATR_RATIO', '1.8'))  # Never enter non-CTA if clamped SL < 1.8x ATR!
 
 # --- 2. Strategy & Dual-Timeframe Scanner Settings ---
@@ -165,11 +171,13 @@ SCANNER_TRADE_PCT = float(os.getenv('SCANNER_TRADE_PCT', '99'))
 MAX_TRADE_USDT = float(os.getenv('MAX_TRADE_USDT', '20'))  # Set 0 in .env to scale dynamically with USDT balance
 MIN_NOTIONAL_USDT = float(os.getenv('MIN_NOTIONAL_USDT', '11'))
 USE_RISK_BASED_SIZING = os.getenv('USE_RISK_BASED_SIZING', 'True' if IS_FUTURES else 'False').lower() in ('true', '1', 't')
-MAX_RISK_PER_TRADE_PCT = float(os.getenv('MAX_RISK_PER_TRADE_PCT', '2.0' if IS_FUTURES else '2.5'))
+MAX_RISK_PER_TRADE_PCT = float(os.getenv('MAX_RISK_PER_TRADE_PCT', '1.5' if IS_FUTURES else '2.5'))
 RISK_SIZING_COST_BUFFER_PCT = float(os.getenv('RISK_SIZING_COST_BUFFER_PCT', '0.40' if IS_FUTURES else '0.30'))
 USE_QUOTE_ORDER_QTY = True
 USE_LIMIT_MAKER_ENTRY = os.getenv('USE_LIMIT_MAKER_ENTRY', 'True').lower() in ('true', '1', 't')
 LIMIT_MAKER_WAIT_SEC = float(os.getenv('LIMIT_MAKER_WAIT_SEC', '6.0'))
+USE_MAKER_NONURGENT_EXITS = os.getenv('USE_MAKER_NONURGENT_EXITS', 'True' if IS_FUTURES else 'False').lower() in ('true', '1', 't')
+MAKER_EXIT_WAIT_SEC = float(os.getenv('MAKER_EXIT_WAIT_SEC', '5.0'))
 USE_EXCHANGE_OCO = True
 OCO_STOP_LIMIT_OFFSET_PCT = 0.8  # Place OCO stopLimitPrice 0.8% below stopPrice trigger
 ROUND_TRIP_FEE_PCT = float(os.getenv('ROUND_TRIP_FEE_PCT', '0.10' if IS_FUTURES else '0.2'))
@@ -231,9 +239,9 @@ SNIPE_BLACKLIST = [
 
 # --- 7. Portfolio Risk & Circuit Breaker Limits ---
 MAX_DAILY_LOSS = float(os.getenv('MAX_DAILY_LOSS', '6'))
-MAX_TOTAL_DRAWDOWN_PCT = float(os.getenv('MAX_TOTAL_DRAWDOWN_PCT', '22.0' if IS_FUTURES else '12.0'))  # Aligned above 19.5% 2Y Futures MaxDD (12% on 1x Spot)
-MAX_TOTAL_OPEN_RISK_PCT = float(os.getenv('MAX_TOTAL_OPEN_RISK_PCT', '5.0' if IS_FUTURES else '6.0'))   # Aggregate stop-loss risk cap across all open slots (<= MAX_DAILY_LOSS)
-MAX_OPEN_TRADES = int(os.getenv('MAX_OPEN_TRADES', '1'))
+MAX_TOTAL_DRAWDOWN_PCT = float(os.getenv('MAX_TOTAL_DRAWDOWN_PCT', '32.0' if IS_FUTURES else '12.0'))  # Aligned above 28.5% 6Y Futures MaxDD (12% on 1x Spot)
+MAX_TOTAL_OPEN_RISK_PCT = float(os.getenv('MAX_TOTAL_OPEN_RISK_PCT', '5.5' if IS_FUTURES else '6.0'))   # Aggregate stop-loss risk cap across all open slots (<= MAX_DAILY_LOSS)
+MAX_OPEN_TRADES = int(os.getenv('MAX_OPEN_TRADES', '3' if IS_FUTURES else '1'))
 MAX_CONSECUTIVE_LOSSES = 2
 CONSECUTIVE_LOSS_COOLDOWN_SEC = int(os.getenv('CONSECUTIVE_LOSS_COOLDOWN_SEC', '14400' if IS_FUTURES else '1800'))
 COOLDOWN_AFTER_SL_SEC = 43200

@@ -124,6 +124,7 @@ class BinanceConnector:
         self._funding_interval_cache: Dict[str, int] = {}
         self._funding_interval_cache_time: float = 0.0
         self._oi_cache: Dict[tuple, tuple] = {}
+        self._oi24_cache: Dict[str, tuple] = {}
         self._fapi_lock = threading.Lock()
         self._fapi_session = req_lib.Session()
         self._fapi_session.mount('https://', adapter)
@@ -641,6 +642,38 @@ class BinanceConnector:
             'funding_interval_hours': iv_h,
             'oi_change_pct': oi_change_pct,
         }
+
+    def get_oi_change_24h_pct(self, symbol: str) -> Optional[float]:
+        """Return 24-hour coin Open Interest % delta via free public `openInterestHist` (cached 15m).
+
+        Returns None on network/API failure (never blocks silently on stale/guessed data).
+        """
+        now = time.time()
+        with self._fapi_lock:
+            if not hasattr(self, '_oi24_cache'):
+                self._oi24_cache = {}
+            cached = self._oi24_cache.get(symbol)
+            if cached and (now - cached[1]) < 900.0:
+                return cached[0]
+        try:
+            r = self._fapi_session.get(
+                'https://fapi.binance.com/futures/data/openInterestHist',
+                params={'symbol': symbol, 'period': '1h', 'limit': 26},
+                timeout=4.0,
+            )
+            if r.status_code == 200:
+                rows = r.json()
+                if isinstance(rows, list) and len(rows) >= 24:
+                    oi_now = float(rows[-1].get('sumOpenInterest', 0) or 0)
+                    oi_24 = float(rows[max(0, len(rows) - 25)].get('sumOpenInterest', 0) or 0)
+                    if oi_now > 0 and oi_24 > 0:
+                        chg = (oi_now - oi_24) / oi_24 * 100.0
+                        with self._fapi_lock:
+                            self._oi24_cache[symbol] = (chg, now)
+                        return chg
+        except Exception as e:
+            log.debug(f"[FUTURES] 24h OI lookup skipped for {symbol}: {e}")
+        return None
 
     def get_all_usdt_symbols(self):
         """Return all currently tradeable USDT spot pairs."""
@@ -1651,6 +1684,7 @@ class BinanceFuturesConnector(BinanceConnector):
         self._funding_interval_cache: Dict[str, int] = {}
         self._funding_interval_cache_time: float = 0.0
         self._oi_cache: Dict[tuple, tuple] = {}
+        self._oi24_cache: Dict[str, tuple] = {}
         self._fapi_lock = threading.Lock()
         self._fapi_session = req_lib.Session()
         self._fapi_session.mount('https://', adapter)
@@ -2508,6 +2542,158 @@ class BinanceFuturesConnector(BinanceConnector):
         except Exception as e:
             log.error(f"[FUTURES CLOSE] {symbol} failed: {e}")
             return None
+
+    def close_position_maker_with_fallback(
+        self, symbol: str, quantity: float, side: str = 'LONG',
+        client_oid: str = None, on_oid_update=None,
+    ):
+        """Post-only GTX reduceOnly exit chase for NON-URGENT exits (saves fees & spread; never used for STOP_LOSS).
+
+        Falls back cleanly to `close_position_market` if the book crosses (-5022), times out, or leaves a remainder.
+        """
+        self._last_order_unsent = False
+        side_norm = str(side or 'LONG').upper()
+        close_side = 'SELL' if side_norm == 'LONG' else 'BUY'
+
+        qty = self._round_lot(symbol, quantity)
+        min_qty = self._get_min_qty(symbol)
+        if qty <= 0 or qty < min_qty:
+            actual = self.get_asset_balance_fresh(symbol, side=side_norm)
+            qty = self._round_lot(symbol, min(actual, quantity))
+            if qty <= 0 or qty < min_qty:
+                log.error(f"[FUTURES MAKER CLOSE] {symbol} ({side_norm}) qty={qty} below minQty={min_qty}")
+                self._last_order_unsent = True
+                return None
+
+        if not hasattr(self.market_client, 'futures_order_book'):
+            return self.close_position_market(symbol, qty, side=side_norm, client_oid=client_oid)
+
+        try:
+            book = self._retry(self.market_client.futures_order_book, symbol=symbol, limit=5)
+            best_bid = float(book['bids'][0][0]) if (book and book.get('bids')) else 0.0
+            best_ask = float(book['asks'][0][0]) if (book and book.get('asks')) else 0.0
+        except Exception:
+            best_bid, best_ask = 0.0, 0.0
+
+        # Maker sell rests at best_ask; maker buy rests at best_bid
+        target_px = best_ask if close_side == 'SELL' else best_bid
+        if target_px <= 0:
+            return self.close_position_market(symbol, qty, side=side_norm, client_oid=client_oid)
+
+        qty_str = self._format_qty(symbol, qty)
+        px_str = self._format_price(symbol, target_px)
+        gtx_oid = client_oid or self._new_client_order_id(symbol, close_side)
+        wait_sec = max(1.0, min(float(getattr(self.cfg, 'MAKER_EXIT_WAIT_SEC', 5.0) or 5.0), 15.0))
+
+        log.info(f"[FUTURES GTX CLOSE] Posting post-only {close_side} {qty_str} {symbol} @ {px_str} (reduceOnly, wait={wait_sec:.0f}s)")
+        try:
+            gtx_order = self.client.futures_create_order(
+                symbol=symbol,
+                side=close_side,
+                type='LIMIT',
+                timeInForce='GTX',
+                quantity=qty_str,
+                price=px_str,
+                reduceOnly='true',
+                newClientOrderId=gtx_oid,
+            )
+        except (BinanceAPIException, BinanceOrderException) as e:
+            code = getattr(e, 'code', None)
+            if code == -2022:
+                log.warning(f"[FUTURES GTX CLOSE] {symbol} reduceOnly rejected (-2022: already closed)")
+                self._last_order_unsent = True
+                return None
+            if code == -1021:
+                self._sync_time()
+            elif code in NON_RETRYABLE_CODES and code != -5022:
+                log.error(f"[FUTURES GTX CLOSE REJECTED] {symbol}: {e}")
+                self._last_order_unsent = True
+                return None
+            elif code is not None and code != -5022:
+                state_amb, rec_amb = self.reconcile_client_order_strict(symbol, gtx_oid)
+                if state_amb == 'FOUND' and rec_amb is not None:
+                    return rec_amb
+                if state_amb == 'NOT_FOUND':
+                    self._last_order_unsent = True
+                return None
+            mkt_oid = self._new_client_order_id(symbol, close_side)
+            if on_oid_update and not on_oid_update(mkt_oid):
+                self._last_order_unsent = True
+                return None
+            log.info(f"[FUTURES GTX CLOSE -> MARKET] {symbol} post-only rejected ({e}); closing at market")
+            return self.close_position_market(symbol, qty, side=side_norm, client_oid=mkt_oid)
+        except Exception as e:
+            log.warning(f"[FUTURES GTX CLOSE] {symbol} submission error ({e}); reconciling before fallback")
+            gtx_order = None
+
+        if isinstance(gtx_order, dict):
+            st0 = str(gtx_order.get('status', '')).upper()
+            if st0 == 'FILLED':
+                gtx_order.setdefault('clientOrderId', gtx_oid)
+                self.invalidate_balance_cache()
+                return gtx_order
+            if st0 == 'EXPIRED':
+                mkt_oid = self._new_client_order_id(symbol, close_side)
+                if on_oid_update and not on_oid_update(mkt_oid):
+                    self._last_order_unsent = True
+                    return None
+                return self.close_position_market(symbol, qty, side=side_norm, client_oid=mkt_oid)
+
+        deadline = time.time() + wait_sec
+        while time.time() < deadline:
+            time.sleep(min(1.5, max(0.1, deadline - time.time())))
+            try:
+                polled = self.client.futures_get_order(symbol=symbol, origClientOrderId=gtx_oid)
+                if isinstance(polled, dict):
+                    st = str(polled.get('status', '')).upper()
+                    if st == 'FILLED':
+                        polled.setdefault('clientOrderId', gtx_oid)
+                        self.invalidate_balance_cache()
+                        return polled
+                    if st in TERMINAL_ORDER_STATUSES:
+                        break
+            except Exception:
+                pass
+
+        state, final_gtx = self.reconcile_client_order_strict(symbol, gtx_oid)
+        if state == 'NOT_FOUND':
+            mkt_oid = self._new_client_order_id(symbol, close_side)
+            if on_oid_update and not on_oid_update(mkt_oid):
+                self._last_order_unsent = True
+                return None
+            return self.close_position_market(symbol, qty, side=side_norm, client_oid=mkt_oid)
+        if state != 'FOUND' or not final_gtx or not self.is_order_terminal(final_gtx):
+            return final_gtx
+
+        exec_qty = float(final_gtx.get('executedQty', 0) or 0)
+        rem_qty = self._round_lot(symbol, max(0.0, qty - exec_qty))
+        if exec_qty > 0:
+            self.invalidate_balance_cache()
+            if rem_qty < min_qty:
+                return final_gtx
+            mkt_oid = self._new_client_order_id(symbol, close_side)
+            if on_oid_update and not on_oid_update(mkt_oid):
+                return final_gtx
+            tail = self.close_position_market(symbol, rem_qty, side=side_norm, client_oid=mkt_oid)
+            if isinstance(tail, dict) and float(tail.get('executedQty', 0) or 0) > 0:
+                p1 = self.avg_fill_price(final_gtx) or target_px
+                q2 = float(tail.get('executedQty', 0) or 0)
+                p2 = self.avg_fill_price(tail) or p1
+                tot_q = exec_qty + q2
+                w_avg = (exec_qty * p1 + q2 * p2) / tot_q if tot_q > 0 else p2
+                merged = dict(tail)
+                merged['executedQty'] = str(tot_q)
+                merged['avgPrice'] = str(w_avg)
+                merged['cumQuote'] = str(tot_q * w_avg)
+                return merged
+            return final_gtx
+
+        mkt_oid = self._new_client_order_id(symbol, close_side)
+        if on_oid_update and not on_oid_update(mkt_oid):
+            self._last_order_unsent = True
+            return None
+        log.info(f"[FUTURES GTX CLOSE -> MARKET] {symbol} unfilled after {wait_sec:.0f}s; closing at market")
+        return self.close_position_market(symbol, qty, side=side_norm, client_oid=mkt_oid)
 
     def market_sell(self, symbol, quantity, client_oid: str = None):
         return self.close_position_market(symbol, quantity, side='LONG', client_oid=client_oid)
