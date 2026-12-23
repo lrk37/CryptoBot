@@ -37,6 +37,19 @@ def exit_triggers(cfg) -> dict:
     return {'fees_pct': fees_pct, 'trail_trigger_pct': trail_trigger, 'be_trigger_pct': be_trigger}
 
 
+def cta_ewma_speeds(cfg):
+    """Return ((fast, slow, weight), ...) for the 3-speed 4h CTA EWMA forecast."""
+    speeds = getattr(cfg, 'CTA_EWMA_SPEEDS', None)
+    if speeds:
+        return tuple(tuple(x) for x in speeds)
+    fast = max(2, int(getattr(cfg, 'CTA_EWMA_FAST_SPAN', 12) or 12))
+    return (
+        (fast, fast * 4, 0.35),
+        (fast * 2, fast * 8, 0.35),
+        (fast * 4, fast * 16, 0.30),
+    )
+
+
 def compute_stops(cfg, kind: str, entry_price: float, atr_value: float = 0.0, side: str = 'LONG'):
     """Return (stop_loss, take_profit, trailing_enabled, trailing_offset_pct).
 
@@ -44,17 +57,18 @@ def compute_stops(cfg, kind: str, entry_price: float, atr_value: float = 0.0, si
     """
     is_short = str(side or 'LONG').upper() == 'SHORT'
     if kind == 'cta_trend':
-        chand_mult = float(getattr(cfg, 'CTA_CHANDELIER_ATR_MULT', 3.5) or 3.5)
+        # Initial SL width stays separate from rolling Chandelier trail (Option A: 3.5x init SL / 2.8x rolling trail on Futures).
+        sl_mult = float(getattr(cfg, 'CTA_INITIAL_SL_ATR_MULT', getattr(cfg, 'CTA_CHANDELIER_ATR_MULT', 3.5)) or 3.5)
         max_sl_pct = float(getattr(cfg, 'CTA_MAX_STOP_LOSS_PCT', 12.0) or 12.0)
         min_sl_pct = max(2.0, float(getattr(cfg, 'MIN_SL_PCT', 1.5) or 1.5))
         max_tp_pct = float(getattr(cfg, 'CTA_MAX_TP_PCT', 35.0) or 35.0)
         if is_short:
-            raw_sl = (entry_price + atr_value * chand_mult) if atr_value > 0 else entry_price * (1 + max_sl_pct / 100.0)
+            raw_sl = (entry_price + atr_value * sl_mult) if atr_value > 0 else entry_price * (1 + max_sl_pct / 100.0)
             sl = max(raw_sl, entry_price * (1 + min_sl_pct / 100.0))
             sl = min(sl, entry_price * (1 + max_sl_pct / 100.0))
             tp = entry_price * max(0.20, 1.0 - max_tp_pct / 100.0)
         else:
-            raw_sl = (entry_price - atr_value * chand_mult) if atr_value > 0 else entry_price * (1 - max_sl_pct / 100.0)
+            raw_sl = (entry_price - atr_value * sl_mult) if atr_value > 0 else entry_price * (1 - max_sl_pct / 100.0)
             sl = min(raw_sl, entry_price * (1 - min_sl_pct / 100.0))
             sl = max(sl, entry_price * (1 - max_sl_pct / 100.0))
             tp = entry_price * (1.0 + max_tp_pct / 100.0)
@@ -816,10 +830,10 @@ class RiskManager:
             atr_last = float(atr.iloc[-1])
             if atr_last <= 0 or math.isnan(atr_last):
                 return False
-            f1 = float((c.ewm(span=12, adjust=False).mean() - c.ewm(span=48, adjust=False).mean()).iloc[-1]) / atr_last
-            f2 = float((c.ewm(span=24, adjust=False).mean() - c.ewm(span=96, adjust=False).mean()).iloc[-1]) / atr_last
-            f3 = float((c.ewm(span=48, adjust=False).mean() - c.ewm(span=192, adjust=False).mean()).iloc[-1]) / atr_last
-            fc = 0.35 * f1 + 0.35 * f2 + 0.30 * f3
+            fc = sum(
+                w * float((c.ewm(span=fast, adjust=False).mean() - c.ewm(span=slow, adjust=False).mean()).iloc[-1]) / atr_last
+                for fast, slow, w in cta_ewma_speeds(self.cfg)
+            )
             return (fc > 0.15) if is_short else (fc < -0.15)
         except Exception:
             return False

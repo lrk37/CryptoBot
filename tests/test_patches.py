@@ -4765,6 +4765,173 @@ class TestHardeningRegressionSuite(InTempDir):
             eng_rt._call_exit_order("SOLUSDT", 1.0, side="LONG", urgent=False)
         self.assertEqual(exit_calls, ["MARKET", "MAKER"])
 
+    def test_option_a_cta_plus_parity_and_spot_isolation(self):
+        """Verify Option A (F1_CTA+_T2.8_TP60_fc8) Futures defaults, Spot isolation, fc8 math, and init-SL vs trail parity."""
+        import runpy
+        import unittest.mock
+        from risk_manager import RiskManager, compute_stops, cta_ewma_speeds
+        from scanner import MarketScanner
+        import backtest as bt_mod
+
+        cfg_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.py")
+        cleared_keys = (
+            "CTA_INITIAL_SL_ATR_MULT",
+            "CTA_CHANDELIER_ATR_MULT",
+            "CTA_MAX_TP_PCT",
+            "CTA_EWMA_FAST_SPAN",
+        )
+
+        def _load_cfg_mode(mode: str):
+            env_patch = {"TRADING_MARKET": mode}
+            with unittest.mock.patch.dict(os.environ, env_patch, clear=False):
+                for k in cleared_keys:
+                    os.environ.pop(k, None)
+                ns = runpy.run_path(cfg_path)
+            return types.SimpleNamespace(**{k: v for k, v in ns.items() if k.isupper()})
+
+        cfg_fut = _load_cfg_mode("futures")
+        cfg_spot = _load_cfg_mode("spot")
+
+        # 1. Futures Option A defaults vs Spot defaults preserved
+        self.assertAlmostEqual(cfg_fut.CTA_INITIAL_SL_ATR_MULT, 3.5)
+        self.assertAlmostEqual(cfg_fut.CTA_CHANDELIER_ATR_MULT, 2.8)
+        self.assertAlmostEqual(cfg_fut.CTA_MAX_TP_PCT, 60.0)
+        self.assertEqual(cfg_fut.CTA_EWMA_FAST_SPAN, 8)
+        self.assertEqual(cta_ewma_speeds(cfg_fut), ((8, 32, 0.35), (16, 64, 0.35), (32, 128, 0.30)))
+
+        self.assertAlmostEqual(cfg_spot.CTA_INITIAL_SL_ATR_MULT, 3.5)
+        self.assertAlmostEqual(cfg_spot.CTA_CHANDELIER_ATR_MULT, 3.5)
+        self.assertAlmostEqual(cfg_spot.CTA_MAX_TP_PCT, 35.0)
+        self.assertEqual(cfg_spot.CTA_EWMA_FAST_SPAN, 12)
+        self.assertEqual(cta_ewma_speeds(cfg_spot), ((12, 48, 0.35), (24, 96, 0.35), (48, 192, 0.30)))
+
+        # Unchanged CTA parameters verified against alpha_lab_families12.py
+        self.assertEqual(cfg_fut.CTA_DONCHIAN_BARS, 120)
+        self.assertAlmostEqual(cfg_fut.CTA_MIN_FORECAST, 0.85)
+        self.assertAlmostEqual(cfg_fut.CTA_MIN_ATR_PCT, 1.15)
+        self.assertAlmostEqual(cfg_fut.CTA_MAX_STOP_LOSS_PCT, 12.0)
+        self.assertAlmostEqual(cfg_fut.CTA_BREAK_EVEN_TRIGGER_PCT, 3.2)
+        self.assertAlmostEqual(cfg_fut.CTA_MIN_BREAK_EVEN_PCT, 2.0)
+        self.assertAlmostEqual(cfg_fut.CTA_ADAPTIVE_BE_ATR_MULT, 1.8)
+        self.assertAlmostEqual(cfg_fut.CTA_STAGNATION_HOURS, 20.0)
+        self.assertAlmostEqual(cfg_fut.CTA_STAGNATION_MAX_MFE_PCT, 1.8)
+        self.assertAlmostEqual(cfg_fut.CTA_STAGNATION_LOSS_PCT, 1.5)
+
+        # Fallback when only CTA_EWMA_FAST_SPAN is overridden in a namespace
+        self.assertEqual(cta_ewma_speeds(make_cfg(CTA_EWMA_FAST_SPAN=8)), ((8, 32, 0.35), (16, 64, 0.35), (32, 128, 0.30)))
+
+        # 2. Initial SL (3.5x ATR) vs hard TP (60% / 35%) parity on LONG and SHORT
+        sl_fl, tp_fl, tr_fl, _ = compute_stops(cfg_fut, "cta_trend", 100.0, atr_value=2.0, side="LONG")
+        self.assertAlmostEqual(sl_fl, 93.0, places=4)    # 100 - 3.5 * 2.0
+        self.assertAlmostEqual(tp_fl, 160.0, places=4)   # 100 * (1 + 0.60)
+        self.assertFalse(tr_fl)
+
+        sl_fs, tp_fs, tr_fs, _ = compute_stops(cfg_fut, "cta_trend", 100.0, atr_value=2.0, side="SHORT")
+        self.assertAlmostEqual(sl_fs, 107.0, places=4)   # 100 + 3.5 * 2.0
+        self.assertAlmostEqual(tp_fs, 40.0, places=4)    # 100 * (1 - 0.60)
+        self.assertFalse(tr_fs)
+
+        sl_sp, tp_sp, _, _ = compute_stops(cfg_spot, "cta_trend", 100.0, atr_value=2.0, side="LONG")
+        self.assertAlmostEqual(sl_sp, 93.0, places=4)
+        self.assertAlmostEqual(tp_sp, 135.0, places=4)   # Spot stays 35%
+
+        # 3. Rolling Chandelier trail uses 2.8x ATR on Futures and 3.5x ATR on Spot (LONG & SHORT)
+        def _mk_rm(c_obj, tag):
+            for k, v in {
+                "POSITIONS_FILE": os.path.join(self.tmp, f"p_{tag}.json"),
+                "TRADE_LOG_FILE": os.path.join(self.tmp, f"t_{tag}.json"),
+                "LOSS_STATE_FILE": os.path.join(self.tmp, f"l_{tag}.json"),
+            }.items():
+                setattr(c_obj, k, v)
+            return RiskManager(c_obj)
+
+        rm_fl = _mk_rm(cfg_fut, "oa_fl")
+        p_fl = rm_fl.open_position("SOLUSDT", 100.0, 1.0, kind="cta_trend", atr_value=2.0, side="LONG", details={"atr": 2.0})
+        self.assertAlmostEqual(p_fl.stop_loss, 93.0, places=4)
+        self.assertAlmostEqual(p_fl.take_profit, 160.0, places=4)
+        self.assertEqual(rm_fl.evaluate(p_fl, 110.0), "HOLD")
+        self.assertAlmostEqual(p_fl.stop_loss, 104.4, places=4)  # 110 - 2.8 * 2.0
+
+        rm_fs = _mk_rm(cfg_fut, "oa_fs")
+        p_fs = rm_fs.open_position("SOLUSDT", 100.0, 1.0, kind="cta_trend", atr_value=2.0, side="SHORT", details={"atr": 2.0})
+        self.assertAlmostEqual(p_fs.stop_loss, 107.0, places=4)
+        self.assertAlmostEqual(p_fs.take_profit, 40.0, places=4)
+        self.assertEqual(rm_fs.evaluate(p_fs, 90.0), "HOLD")
+        self.assertAlmostEqual(p_fs.stop_loss, 95.6, places=4)   # 90 + 2.8 * 2.0
+
+        rm_sp = _mk_rm(cfg_spot, "oa_sp")
+        p_sp = rm_sp.open_position("SOLUSDT", 100.0, 1.0, kind="cta_trend", atr_value=2.0, side="LONG", details={"atr": 2.0})
+        self.assertEqual(rm_sp.evaluate(p_sp, 110.0), "HOLD")
+        self.assertAlmostEqual(p_sp.stop_loss, 103.0, places=4)  # 110 - 3.5 * 2.0
+
+        # 4. Exact fc8 vs fc12 forecast parity across scanner._analyze_cta_trend_4h, risk_manager._cta_trend_flipped, and backtest
+        n = 260
+        idx_4h = pd.date_range("2026-06-01", periods=n, freq="4h", tz="UTC")
+        closes_4h = np.concatenate([np.full(180, 100.0), np.linspace(100.5, 126.0, 78), [132.0, 132.5]])
+        df_4h = pd.DataFrame({
+            "open": closes_4h - 0.5, "high": closes_4h + 2.0, "low": closes_4h - 2.0,
+            "close": closes_4h, "volume": np.full(n, 1000.0), "quote_vol": closes_4h * 1000.0,
+            "tb_base": np.full(n, 650.0),
+        }, index=idx_4h)
+        closed = df_4h.iloc[:-1]
+        c4, h4, l4 = closed["close"], closed["high"], closed["low"]
+        tr4 = pd.concat([h4 - l4, (h4 - c4.shift()).abs(), (l4 - c4.shift()).abs()], axis=1).max(axis=1)
+        atr4 = tr4.ewm(alpha=1 / 14, adjust=False).mean()
+        def _fc(base_span):
+            g1 = (c4.ewm(span=base_span, adjust=False).mean() - c4.ewm(span=base_span * 4, adjust=False).mean()) / atr4
+            g2 = (c4.ewm(span=base_span * 2, adjust=False).mean() - c4.ewm(span=base_span * 8, adjust=False).mean()) / atr4
+            g3 = (c4.ewm(span=base_span * 4, adjust=False).mean() - c4.ewm(span=base_span * 16, adjust=False).mean()) / atr4
+            return float((0.35 * g1 + 0.35 * g2 + 0.30 * g3).iloc[-1])
+        expected_fc8 = _fc(8)
+        expected_fc12 = _fc(12)
+        self.assertNotAlmostEqual(expected_fc8, expected_fc12, places=3)
+
+        ex_fc = types.SimpleNamespace(
+            get_candles=lambda sym, interval="4h", limit=500: df_4h,
+            get_listing_age_days=lambda *a, **k: 200,
+            get_spread_pct=lambda s: 0.03,
+        )
+        cfg_fut.CTA_FUTURES_MAJORS_ONLY = True
+        cfg_fut.CTA_REQUIRE_TAKER_BUY_CONFIRM = True
+        cfg_fut.ENABLE_RS30_RANKING = False
+        cfg_fut.ENABLE_CTA_TREND_ENGINE = True
+        res_fut = MarketScanner(ex_fc, cfg_fut)._analyze_cta_trend_4h("SOLUSDT", is_futures=True, direction="both")
+        self.assertIsNotNone(res_fut)
+        self.assertAlmostEqual(res_fut.breakout_atr_ratio, abs(expected_fc8), places=3)
+
+        cfg_spot.ENABLE_CTA_TREND_ENGINE = True
+        cfg_spot.CTA_SPOT_MAJORS_ONLY = True
+        res_spot = MarketScanner(ex_fc, cfg_spot)._analyze_cta_trend_4h("SOLUSDT", is_futures=False, direction="long_only")
+        self.assertIsNotNone(res_spot)
+        self.assertAlmostEqual(res_spot.breakout_atr_ratio, abs(expected_fc12), places=3)
+
+        # risk_manager._cta_trend_flipped distinguishes fc8 vs fc12 on a freshly turned series
+        rev_c = np.concatenate([np.full(140, 100.0), np.linspace(100.0, 140.0, 70), np.linspace(140.0, 112.0, 40), [111.5]])
+        df_rev = pd.DataFrame({
+            "open": rev_c + 0.3, "high": rev_c + 2.0, "low": rev_c - 2.0,
+            "close": rev_c, "volume": np.full(len(rev_c), 1000.0),
+        }, index=pd.date_range("2026-06-01", periods=len(rev_c), freq="4h", tz="UTC"))
+        rm_fl.set_exchange(types.SimpleNamespace(get_candles=lambda *a, **k: df_rev))
+        rm_sp.set_exchange(types.SimpleNamespace(get_candles=lambda *a, **k: df_rev))
+        cr = df_rev.iloc[:-1]["close"]
+        hr, lr = df_rev.iloc[:-1]["high"], df_rev.iloc[:-1]["low"]
+        trr = pd.concat([hr - lr, (hr - cr.shift()).abs(), (lr - cr.shift()).abs()], axis=1).max(axis=1)
+        atrr = trr.ewm(alpha=1 / 14, adjust=False).mean()
+        rev_fc8 = float(sum(w * (cr.ewm(span=f, adjust=False).mean() - cr.ewm(span=s, adjust=False).mean()) / atrr for f, s, w in ((8, 32, 0.35), (16, 64, 0.35), (32, 128, 0.30))).iloc[-1])
+        rev_fc12 = float(sum(w * (cr.ewm(span=f, adjust=False).mean() - cr.ewm(span=s, adjust=False).mean()) / atrr for f, s, w in ((12, 48, 0.35), (24, 96, 0.35), (48, 192, 0.30))).iloc[-1])
+        self.assertEqual(rm_fl._cta_trend_flipped("SOLUSDT", is_short=False, interval="4h"), rev_fc8 < -0.15)
+        self.assertEqual(rm_sp._cta_trend_flipped("SOLUSDT", is_short=False, interval="4h"), rev_fc12 < -0.15)
+
+        # Backtester runs end-to-end under Futures Option A config with Gate 0 exact accounting parity
+        with unittest.mock.patch.object(bt_mod, "cfg", cfg_fut):
+            bt_oa = bt_mod.StrategyBacktester(
+                initial_capital=100.0, trade_size_usdt=30.0, market="futures", leverage=3.0, enable_cta_trend=True
+            )
+            m_oa = bt_oa.run("SOLUSDT", df_4h, interval="4h", btc_df=df_4h)
+        self.assertGreaterEqual(m_oa.get("total_trades", 0), 1)
+        self.assertEqual(round(bt_oa.trades[0]["tp_pct"], 2), 60.0)
+        self.assertAlmostEqual(bt_oa.capital, 100.0 + sum(t["pnl_usdt"] for t in bt_oa.trades), places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

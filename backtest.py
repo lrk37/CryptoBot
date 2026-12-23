@@ -37,7 +37,7 @@ except ImportError:
     Client = None
 
 import config as cfg
-from risk_manager import compute_stops, exit_triggers
+from risk_manager import compute_stops, cta_ewma_speeds, exit_triggers
 
 DATA_DIR = Path("data")
 
@@ -249,10 +249,11 @@ class StrategyBacktester:
                 c4, h4, l4 = d4['close'], d4['high'], d4['low']
                 tr4 = pd.concat([h4 - l4, (h4 - c4.shift()).abs(), (l4 - c4.shift()).abs()], axis=1).max(axis=1)
                 atr4 = tr4.ewm(alpha=1 / 14, adjust=False).mean()
-                f1 = (c4.ewm(span=12, adjust=False).mean() - c4.ewm(span=48, adjust=False).mean()) / atr4.replace(0, np.nan)
-                f2 = (c4.ewm(span=24, adjust=False).mean() - c4.ewm(span=96, adjust=False).mean()) / atr4.replace(0, np.nan)
-                f3 = (c4.ewm(span=48, adjust=False).mean() - c4.ewm(span=192, adjust=False).mean()) / atr4.replace(0, np.nan)
-                d4['forecast'] = 0.35 * f1 + 0.35 * f2 + 0.30 * f3
+                atr4_safe = atr4.replace(0, np.nan)
+                d4['forecast'] = sum(
+                    w * (c4.ewm(span=fast, adjust=False).mean() - c4.ewm(span=slow, adjust=False).mean()) / atr4_safe
+                    for fast, slow, w in cta_ewma_speeds(cfg)
+                )
                 d4['atr4'] = atr4
                 d4['ema200'] = c4.ewm(span=200, adjust=False).mean()
                 d4['hi_chan'] = h4.shift(1).rolling(donch_b).max()

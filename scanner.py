@@ -329,11 +329,13 @@ class MarketScanner:
             if np.isnan(atr_val) or atr_val <= 0 or (atr_val / last_close * 100.0) < min_cta_atr_pct:
                 return None
 
-            # 3-speed ATR-normalized EWMA forecast (12/48, 24/96, 48/192 on 4h bars)
-            f1 = (close.ewm(span=12, adjust=False).mean() - close.ewm(span=48, adjust=False).mean()) / atr_series.replace(0, np.nan)
-            f2 = (close.ewm(span=24, adjust=False).mean() - close.ewm(span=96, adjust=False).mean()) / atr_series.replace(0, np.nan)
-            f3 = (close.ewm(span=48, adjust=False).mean() - close.ewm(span=192, adjust=False).mean()) / atr_series.replace(0, np.nan)
-            forecast = float((0.35 * f1 + 0.35 * f2 + 0.30 * f3).iloc[-1])
+            # 3-speed ATR-normalized EWMA forecast (Futures Option A: 8/32, 16/64, 32/128; Spot: 12/48, 24/96, 48/192)
+            from risk_manager import cta_ewma_speeds
+            atr_safe = atr_series.replace(0, np.nan)
+            forecast = float(sum(
+                w * (close.ewm(span=fast, adjust=False).mean() - close.ewm(span=slow, adjust=False).mean()) / atr_safe
+                for fast, slow, w in cta_ewma_speeds(self.cfg)
+            ).iloc[-1])
             if np.isnan(forecast):
                 return None
 

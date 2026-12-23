@@ -80,11 +80,15 @@ FUTURES_ENABLE_CLIMAX_SHORT = os.getenv('FUTURES_ENABLE_CLIMAX_SHORT', 'False').
 ENABLE_CTA_TREND_ENGINE = os.getenv('ENABLE_CTA_TREND_ENGINE', 'True').lower() in ('true', '1', 't')
 CTA_TREND_INTERVAL = os.getenv('CTA_TREND_INTERVAL', '4h').strip()
 CTA_DONCHIAN_BARS = int(os.getenv('CTA_DONCHIAN_BARS', '120'))  # 20 days on 4h candles
-CTA_CHANDELIER_ATR_MULT = float(os.getenv('CTA_CHANDELIER_ATR_MULT', '3.5'))
+# Option A (F1_CTA+_T2.8_TP60_fc8) on Futures: initial SL stays 3.5x ATR (cta_sl_atr=3.5), rolling Chandelier tightens to 2.8x,
+# right-tail TP expands to 60%, and 3-speed 4h EWMA shifts to 8/32, 16/64, 32/128. Spot defaults stay 3.5 / 35% / 12-48.
+CTA_INITIAL_SL_ATR_MULT = float(os.getenv('CTA_INITIAL_SL_ATR_MULT', '3.5'))
+CTA_CHANDELIER_ATR_MULT = float(os.getenv('CTA_CHANDELIER_ATR_MULT', '2.8' if IS_FUTURES else '3.5'))
+CTA_EWMA_FAST_SPAN = max(2, int(os.getenv('CTA_EWMA_FAST_SPAN', '8' if IS_FUTURES else '12')))  # 3-speed 4h EWMA: (f,4f,0.35),(2f,8f,0.35),(4f,16f,0.30) -> Futures 8/32,16/64,32/128; Spot 12/48,24/96,48/192
 CTA_MIN_FORECAST = float(os.getenv('CTA_MIN_FORECAST', '0.85'))
 CTA_MIN_ATR_PCT = float(os.getenv('CTA_MIN_ATR_PCT', '1.15'))  # Skip sleepy low-ATR 4h charts (<1.15% ATR/price)
 CTA_MAX_STOP_LOSS_PCT = float(os.getenv('CTA_MAX_STOP_LOSS_PCT', '12.0'))
-CTA_MAX_TP_PCT = float(os.getenv('CTA_MAX_TP_PCT', '35.0'))
+CTA_MAX_TP_PCT = float(os.getenv('CTA_MAX_TP_PCT', '60.0' if IS_FUTURES else '35.0'))
 CTA_RISK_PER_TRADE_PCT = float(os.getenv('CTA_RISK_PER_TRADE_PCT', '1.8' if IS_FUTURES else '2.5'))
 CTA_APLUS_RISK_PCT = float(os.getenv('CTA_APLUS_RISK_PCT', '2.5' if IS_FUTURES else '3.5'))
 SCANNER_APLUS_RISK_PCT = float(os.getenv('SCANNER_APLUS_RISK_PCT', '2.0' if IS_FUTURES else '2.5'))
