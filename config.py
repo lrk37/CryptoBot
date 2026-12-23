@@ -217,7 +217,7 @@ MAX_FORMING_HIGH_PCT = 0.85      # Skip if forming bar wick already ran >=0.85% 
 MAX_FORMING_DUMP_PCT = -1.20     # Skip if forming bar is actively collapsing >1.2% below signal close
 SCANNER_MAX_WORKERS = 6          # Parallel kline fetch threads (cuts 50-symbol scan from ~25s to ~3s)
 
-# Stablecoins, wrapped tokens & fee token (BNB) excluded from scanning
+# Stablecoins, wrapped tokens & fee token (BNB; excluded on Spot only, unlocked on USD-M Futures in scanner.py)
 SNIPE_BLACKLIST = [
     'BNBUSDT',
     'USDCUSDT',

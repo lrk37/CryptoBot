@@ -119,7 +119,11 @@ class MarketScanner:
             log.error(f"[SCANNER] Failed to fetch symbol list: {e}")
             return []
 
+        is_fut = str(getattr(self.cfg, 'TRADING_MARKET', 'spot') or 'spot').strip().lower() == 'futures'
         blacklist = set(getattr(self.cfg, 'SNIPE_BLACKLIST', []))
+        # BNBUSDT stays blacklisted on Spot to protect BNB fee reserves; USD-M Futures pays fees in USDT.
+        if is_fut:
+            blacklist.discard('BNBUSDT')
         known_stable_prefixes = {'USD', 'EUR', 'GBP', 'DAI', 'BUSD', 'USDC', 'USDT', 'TUSD', 'FDUSD', 'RLUSD', 'USDS', 'USDP', 'AEUR', 'EURI'}
         candidates = []
         for s in all_symbols:

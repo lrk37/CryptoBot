@@ -387,6 +387,77 @@ class TestScanner(unittest.TestCase):
         sc.scan_market()
         self.assertEqual(sorted(seen), sorted(syms[-5:]))
 
+    def test_bnb_unlocked_only_on_futures(self):
+        from scanner import MarketScanner
+
+        # Config safety invariants: BNBUSDT stays in SNIPE_BLACKLIST for Spot and in CTA_FUTURES_MAJORS for Futures
+        self.assertIn("BNBUSDT", real_cfg.SNIPE_BLACKLIST)
+        self.assertIn("BNBUSDT", real_cfg.CTA_FUTURES_MAJORS)
+        for blocked in ("USDCUSDT", "FDUSDUSDT", "WBTCUSDT", "WBETHUSDT", "EURUSDT", "USDSUSDT"):
+            self.assertIn(blocked, real_cfg.SNIPE_BLACKLIST)
+
+        syms = ["SOLUSDT", "BNBUSDT", "USDCUSDT", "FDUSDUSDT", "WBTCUSDT", "WBETHUSDT", "EURUSDT", "USDSUSDT", "USDEUSDT"]
+        ticks = {s: {"quoteVolume": "50000000"} for s in syms}
+        ex = types.SimpleNamespace(get_all_usdt_symbols=lambda: syms, get_24h_tickers=lambda: ticks)
+
+        # Spot: BNBUSDT, stablecoins, and wrapped tokens are ALL excluded
+        cfg_spot = make_cfg(
+            TRADING_MARKET="spot",
+            ENABLE_CTA_TREND_ENGINE=True,
+            MAX_SCAN_CANDIDATES=50,
+            MIN_SCAN_VOLUME_USDT=20_000_000,
+            SCANNER_MAX_WORKERS=1,
+            SNIPE_BLACKLIST=list(real_cfg.SNIPE_BLACKLIST),
+        )
+        sc_spot = MarketScanner(ex, cfg_spot)
+        seen_spot = []
+        sc_spot._analyze_symbol = lambda s: seen_spot.append(s)
+        sc_spot.scan_market()
+        self.assertEqual(seen_spot, ["SOLUSDT"])
+
+        # Futures: ONLY BNBUSDT is unlocked; stablecoins & wrapped tokens stay excluded and config list is unmutated
+        cfg_fut = make_cfg(
+            TRADING_MARKET="futures",
+            ENABLE_CTA_TREND_ENGINE=True,
+            CTA_FUTURES_MAJORS_ONLY=True,
+            CTA_FUTURES_MAJORS=list(real_cfg.CTA_FUTURES_MAJORS),
+            MAX_SCAN_CANDIDATES=50,
+            MIN_SCAN_VOLUME_USDT=20_000_000,
+            SCANNER_MAX_WORKERS=1,
+            SNIPE_BLACKLIST=list(real_cfg.SNIPE_BLACKLIST),
+        )
+        sc_fut = MarketScanner(ex, cfg_fut)
+        seen_fut = []
+        sc_fut._analyze_symbol = lambda s: seen_fut.append(s)
+        sc_fut.scan_market()
+        self.assertEqual(sorted(seen_fut), ["BNBUSDT", "SOLUSDT"])
+        self.assertIn("BNBUSDT", cfg_fut.SNIPE_BLACKLIST)
+
+        # Futures active position dedup still skips BNBUSDT
+        seen_active = []
+        sc_fut._analyze_symbol = lambda s: seen_active.append(s)
+        sc_fut.scan_market(active_symbols=["BNBUSDT"])
+        self.assertEqual(seen_active, ["SOLUSDT"])
+
+        # Futures CTA major pinning includes BNBUSDT even when outside MAX_SCAN_CANDIDATES volume window
+        ticks_pin = {"MEME00USDT": {"quoteVolume": "500000000"}, "BNBUSDT": {"quoteVolume": "25000000"}, "USDCUSDT": {"quoteVolume": "400000000"}}
+        ex_pin = types.SimpleNamespace(get_all_usdt_symbols=lambda: list(ticks_pin.keys()), get_24h_tickers=lambda: ticks_pin)
+        cfg_pin = make_cfg(
+            TRADING_MARKET="futures",
+            ENABLE_CTA_TREND_ENGINE=True,
+            CTA_FUTURES_MAJORS_ONLY=True,
+            CTA_FUTURES_MAJORS=["BNBUSDT"],
+            MAX_SCAN_CANDIDATES=1,
+            MIN_SCAN_VOLUME_USDT=20_000_000,
+            SCANNER_MAX_WORKERS=1,
+            SNIPE_BLACKLIST=list(real_cfg.SNIPE_BLACKLIST),
+        )
+        sc_pin = MarketScanner(ex_pin, cfg_pin)
+        seen_pin = []
+        sc_pin._analyze_symbol = lambda s: seen_pin.append(s)
+        sc_pin.scan_market()
+        self.assertEqual(sorted(seen_pin), ["BNBUSDT", "MEME00USDT"])
+
     def test_btc_regime_uses_closed_candle_and_fails_closed(self):
         from scanner import MarketScanner
         # 210 downward candles (close=90 < EMA200) + 1 forming candle spiking to 200
