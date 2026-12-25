@@ -9,7 +9,10 @@ WorkingDirectory=/home/ubuntu/CryptoBot
 ExecStart=/home/ubuntu/CryptoBot/venv/bin/python /home/ubuntu/CryptoBot/dashboard.py --host 127.0.0.1 --port 8050
 Restart=on-failure
 RestartSec=5
-EnvironmentFile=-/home/ubuntu/CryptoBot/.env
+KillSignal=SIGINT
+TimeoutStopSec=30
+# Note: EnvironmentFile= is intentionally omitted so config.py's python-dotenv
+# reads .env directly without systemd mangling inline '#' comments.
 
 StandardOutput=journal
 StandardError=journal

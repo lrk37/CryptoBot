@@ -71,7 +71,7 @@ def run_audit(base_dir: str = ".", check_live: bool = False, test_write: bool = 
             f"Portfolio caps: {open_risk_cap:.1f}% total open risk | {daily_loss_cap:.1f}% daily loss | {max_dd_cap:.1f}% peak DD ({max_open} max slots)"
         )
 
-    api_k = getattr(cfg, "TESTNET_API_KEY" if (testnet and not is_fut) else "API_KEY", "") or getattr(cfg, "BINANCE_API_KEY", "")
+    api_k = getattr(cfg, "API_KEY", "")
     if not api_k:
         warnings.append("Binance API key is currently blank in environment.")
     else:
@@ -162,33 +162,200 @@ def run_audit(base_dir: str = ".", check_live: bool = False, test_write: bool = 
                     else:
                         err_m = getattr(conn, "last_entry_error", "") or "ensure_symbol_setup returned False"
                         issues.append(f"Live Futures write/margin setup failed: {err_m}")
+            elif (not is_fut) and hasattr(conn, "client"):
+                # Live Spot reconciliation: USDT free/locked, API-key perms, BNB fee reserve, holdings vs positions.json, open OCOs
+                raw_acc = {}
+                if hasattr(conn.client, "get_account"):
+                    raw_acc = conn._retry(conn.client.get_account) or {}
+                bal_map = {}
+                for b in (raw_acc.get("balances") or []):
+                    asset = str(b.get("asset") or "").upper()
+                    if not asset:
+                        continue
+                    b_free = float(b.get("free", 0.0) or 0.0)
+                    b_locked = float(b.get("locked", 0.0) or 0.0)
+                    bal_map[asset] = {"free": b_free, "locked": b_locked, "total": b_free + b_locked}
+
+                usdt_free = bal_map.get("USDT", {}).get("free", free_u)
+                usdt_locked = bal_map.get("USDT", {}).get("locked", 0.0)
+                live_summary["usdt_free"] = round(usdt_free, 2)
+                live_summary["usdt_locked"] = round(usdt_locked, 2)
+                passes.append(f"Live Spot USDT balance: Free=${usdt_free:.2f} | Locked=${usdt_locked:.2f}")
+
+                if "canTrade" in raw_acc and not raw_acc.get("canTrade"):
+                    issues.append("Binance Spot account reports canTrade=False (Spot trading disabled on account).")
+
+                if not testnet and hasattr(conn.client, "get_account_api_permissions"):
+                    try:
+                        api_perms = conn._retry(conn.client.get_account_api_permissions) or {}
+                        if isinstance(api_perms, dict) and "enableSpotAndMarginTrading" in api_perms:
+                            spot_ok = bool(api_perms.get("enableSpotAndMarginTrading"))
+                            live_summary["spot_trading_enabled"] = spot_ok
+                            if not spot_ok:
+                                issues.append(
+                                    "API key has enableSpotAndMarginTrading=False (Read-Only key will fail live Spot orders with -2015)!"
+                                )
+                            else:
+                                passes.append("Spot API key permission verified: enableSpotAndMarginTrading=True.")
+                            if api_perms.get("enableWithdrawals"):
+                                warnings.append("API key has enableWithdrawals=True — disable withdrawals for safety.")
+                    except Exception as perm_err:
+                        warnings.append(f"Could not query Spot API key permissions (apiRestrictions): {perm_err}")
+
+                if hasattr(conn, "check_bnb_fee_reserve"):
+                    min_bnb = float(getattr(cfg, "MIN_BNB_FEE_RESERVE_USDT", 1.0) or 1.0)
+                    bnb_res = conn.check_bnb_fee_reserve(min_bnb_usdt=min_bnb) or {}
+                    live_summary["bnb_reserve"] = bnb_res
+                    if not testnet:
+                        if not bnb_res.get("ok"):
+                            warnings.append(
+                                f"Spot BNB fee reserve {bnb_res.get('reason', 'LOW_BNB')}: "
+                                f"{float(bnb_res.get('bnb_free', 0.0) or 0.0):.6f} BNB "
+                                f"(~${float(bnb_res.get('bnb_usdt', 0.0) or 0.0):.2f} USDT < ${min_bnb:.2f}) — "
+                                f"0 BNB deducts 0.10% fee in base coin and creates dust."
+                            )
+                        else:
+                            passes.append(
+                                f"Spot BNB fee reserve OK: {float(bnb_res.get('bnb_free', 0.0) or 0.0):.6f} BNB "
+                                f"(~${float(bnb_res.get('bnb_usdt', 0.0) or 0.0):.2f} USDT)."
+                            )
+                    else:
+                        passes.append(
+                            f"Spot Testnet BNB balance: {float(bnb_res.get('bnb_free', 0.0) or 0.0):.6f} BNB (informational on Testnet)."
+                        )
+
+                # Spot holdings vs local positions.json
+                for sym, p in (positions or {}).items():
+                    expected_qty = float(p.get("quantity", 0.0) or 0.0)
+                    base_asset = sym.removesuffix("USDT")
+                    if base_asset in bal_map:
+                        held_total = bal_map[base_asset]["total"]
+                    elif hasattr(conn, "get_asset_total"):
+                        held_total = float(conn.get_asset_total(sym) or 0.0)
+                    else:
+                        held_total = 0.0
+                    if expected_qty > 0 and held_total < expected_qty * 0.9:
+                        issues.append(
+                            f"SPOT HOLDING MISMATCH for {sym}: {pos_fn} expects {expected_qty:.6f} {base_asset}, "
+                            f"but Binance Spot holds {held_total:.6f} (free+locked)!"
+                        )
+                    else:
+                        passes.append(
+                            f"Spot holding verified for {sym}: {held_total:.6f} {base_asset} (tracked {expected_qty:.6f})."
+                        )
+
+                # Detect untracked non-dust Spot holdings
+                tracked_bases = {s.removesuffix("USDT").upper() for s in (positions or {})}
+                ignored_bases = {
+                    "USDT", "BNB", "USDC", "BUSD", "TUSD", "FDUSD", "DAI",
+                    "USDS", "USDP", "RLUSD", "EUR", "EURI", "AEUR", "GBP",
+                }
+                untracked_spot = []
+                for asset, binfo in bal_map.items():
+                    tot_amt = binfo["total"]
+                    if tot_amt <= 0 or asset in tracked_bases or asset in ignored_bases or asset.startswith("LD"):
+                        continue
+                    cand_sym = f"{asset}USDT"
+                    px_est = 0.0
+                    try:
+                        px_est = float(conn.get_price(cand_sym) or 0.0)
+                    except Exception:
+                        px_est = 0.0
+                    notional_est = (tot_amt * px_est) if px_est > 0 else 0.0
+                    is_non_dust = False
+                    if px_est > 0 and hasattr(conn, "is_sellable_qty"):
+                        try:
+                            is_non_dust = bool(conn.is_sellable_qty(cand_sym, tot_amt, px_est))
+                        except Exception:
+                            is_non_dust = notional_est >= 5.0
+                    elif notional_est >= 5.0:
+                        is_non_dust = True
+                    if is_non_dust:
+                        untracked_spot.append(asset)
+                        warnings.append(
+                            f"UNTRACKED SPOT HOLDING on Binance: {asset} total={tot_amt:.6f} "
+                            f"(~${notional_est:.2f} USDT) not in {pos_fn}."
+                        )
+                live_summary["untracked_spot_assets"] = untracked_spot
+
+                # Live open OCO verification
+                open_ocos = None
+                try:
+                    if hasattr(conn.client, "get_open_oco_orders"):
+                        open_ocos = conn._retry(conn.client.get_open_oco_orders)
+                    elif hasattr(conn.client, "_get"):
+                        open_ocos = conn._retry(conn.client._get, "openOrderList", True)
+                except Exception as oco_err:
+                    warnings.append(f"Could not fetch live Spot open OCO orders: {oco_err}")
+                    open_ocos = None
+
+                if isinstance(open_ocos, list):
+                    open_oco_by_id = {}
+                    for o in open_ocos:
+                        if isinstance(o, dict) and o.get("orderListId") is not None:
+                            try:
+                                open_oco_by_id[int(o["orderListId"])] = o
+                            except (TypeError, ValueError):
+                                pass
+                    live_summary["open_oco_count"] = len(open_oco_by_id)
+
+                    for sym, p in (positions or {}).items():
+                        dt = p.get("details") or {}
+                        rec_lid = dt.get("oco_order_list_id")
+                        if rec_lid is None:
+                            continue
+                        try:
+                            int_lid = int(rec_lid)
+                        except (TypeError, ValueError):
+                            issues.append(f"Invalid Spot oco_order_list_id={rec_lid!r} recorded for {sym} in {pos_fn}!")
+                            continue
+                        if int_lid in open_oco_by_id:
+                            passes.append(f"Live Spot OCO verified OPEN on Binance for {sym} (orderListId={int_lid}).")
+                        else:
+                            issues.append(
+                                f"MISSING LIVE SPOT OCO for {sym}: {pos_fn} records orderListId={int_lid}, "
+                                f"but it is NOT open on Binance Spot!"
+                            )
+
+                    for lid, o in open_oco_by_id.items():
+                        osym = str(o.get("symbol") or "")
+                        if osym and osym not in (positions or {}):
+                            warnings.append(
+                                f"Untracked live Spot OCO open on Binance: {osym} (orderListId={lid}) not in {pos_fn}."
+                            )
+
+                if not positions and not untracked_spot:
+                    passes.append("Exchange <-> local Spot position state 100% in sync (0 open positions).")
         except Exception as e:
             issues.append(f"Live Binance reconciliation check failed: {e}")
 
     # 4. Closed-Trade Forensic Summary (group partial fills by trade_id to match risk_manager.py & dashboard.py)
     trade_stats = {"total": 0}
     if trades:
-        grouped_pnls = []
+        grouped_trades = []
         by_tid = {}
         for t in trades:
             p = float(t.get("net_pnl_usdt", t.get("pnl_usdt", 0.0)) or 0.0)
+            mfe = float(t.get("mfe_pct", 0.0) or 0.0)
             tid = t.get("trade_id")
             if tid:
                 if tid in by_tid:
-                    grouped_pnls[by_tid[tid]] += p
+                    rec = grouped_trades[by_tid[tid]]
+                    rec["pnl"] += p
+                    rec["mfe"] = max(rec["mfe"], mfe)
                 else:
-                    by_tid[tid] = len(grouped_pnls)
-                    grouped_pnls.append(p)
+                    by_tid[tid] = len(grouped_trades)
+                    grouped_trades.append({"pnl": p, "mfe": mfe})
             else:
-                grouped_pnls.append(p)
-        pnls = grouped_pnls
+                grouped_trades.append({"pnl": p, "mfe": mfe})
+        pnls = [g["pnl"] for g in grouped_trades]
         wins = [x for x in pnls if x > 0]
         losses = [x for x in pnls if x <= 0]
         gw = sum(wins)
         gl = abs(sum(losses))
         fees_tot = sum(float(t.get("est_fees_usdt", 0.0) or 0.0) for t in trades)
         fund_tot = sum(float(t.get("funding_usdt", 0.0) or 0.0) for t in trades)
-        loser_mfes = [float(t.get("mfe_pct", 0.0) or 0.0) for t in trades if float(t.get("net_pnl_usdt", t.get("pnl_usdt", 0.0)) or 0.0) <= 0]
+        loser_mfes = [g["mfe"] for g in grouped_trades if g["pnl"] <= 0]
         trade_stats = {
             "total": len(pnls),
             "wins": len(wins),

@@ -9,6 +9,7 @@ Validates:
 """
 
 import sys
+import time
 import subprocess
 import logging
 from binance.client import Client
@@ -76,7 +77,9 @@ def main():
 
         if is_futures:
             f_time = client.futures_time()
-            print(f"[+] Futures Time Check : OK ({f_time['serverTime']})")
+            local_ms = int(time.time() * 1000)
+            client.timestamp_offset = int(f_time['serverTime']) - local_ms
+            print(f"[+] Futures Time Check : OK ({f_time['serverTime']} | offset={client.timestamp_offset:+d} ms)")
             f_acct = client.futures_account()
             can_trade_fut = f_acct.get('canTrade', True)
             pm = client.futures_get_position_mode()
@@ -102,23 +105,51 @@ def main():
             if can_trade_fut:
                 print("[SUCCESS] API Key is valid and authorized for USD-M Futures trading!")
             else:
-                print("[WARNING] API Key connected, but FUTURES TRADING is disabled on Binance.")
+                print("[FAIL] API Key connected, but FUTURES TRADING is disabled on Binance.")
+                print("=" * 60)
+                sys.exit(1)
             print("=" * 60)
             return
 
-        # Check server time
+        # Check server time & apply clock offset so signed endpoints never fail with -1021
         server_time = client.get_server_time()
-        print(f"[+] Server Time Check  : OK ({server_time['serverTime']})")
+        local_ms = int(time.time() * 1000)
+        client.timestamp_offset = int(server_time['serverTime']) - local_ms
+        print(f"[+] Server Time Check  : OK ({server_time['serverTime']} | offset={client.timestamp_offset:+d} ms)")
 
-        # Check account status & permissions
+        # Check account status & API-key trading permissions
         acct = client.get_account()
-        can_trade = acct.get('canTrade', False)
-        can_withdraw = acct.get('canWithdraw', False)
-        can_deposit = acct.get('canDeposit', False)
+        acct_can_trade = bool(acct.get('canTrade', False))
+        can_withdraw = bool(acct.get('canWithdraw', False))
+        can_deposit = bool(acct.get('canDeposit', False))
 
-        print("\n--- Account Permissions ---")
-        print(f"  Spot Trading Enabled : {'YES' if can_trade else 'NO [!] (Enable Spot Trading in API Management)'}")
-        print(f"  Withdrawals Allowed  : {'YES' if can_withdraw else 'NO (Recommended: keep disabled for safety)'}")
+        key_spot_enabled = acct_can_trade
+        key_withdraw_enabled = can_withdraw
+        key_perm_error = None
+        if not is_testnet:
+            try:
+                api_perms = client.get_account_api_permissions() or {}
+                if isinstance(api_perms, dict) and 'enableSpotAndMarginTrading' in api_perms:
+                    key_spot_enabled = bool(api_perms.get('enableSpotAndMarginTrading', False))
+                    key_withdraw_enabled = bool(api_perms.get('enableWithdrawals', False))
+                else:
+                    key_spot_enabled = False
+                    key_perm_error = "Response missing 'enableSpotAndMarginTrading'"
+            except Exception as pe:
+                key_spot_enabled = False
+                key_perm_error = str(pe)
+
+        spot_authorized = bool(acct_can_trade and key_spot_enabled)
+
+        print("\n--- Account & API Key Permissions ---")
+        print(f"  Account canTrade     : {'YES' if acct_can_trade else 'NO [!]'}")
+        if is_testnet:
+            print("  API Key Spot Perm    : SKIPPED (Spot Testnet does not expose /sapi/v1/account/apiRestrictions)")
+        elif key_perm_error:
+            print(f"  API Key Spot Perm    : ERROR [!] ({key_perm_error})")
+        else:
+            print(f"  API Key Spot Trading : {'YES' if key_spot_enabled else 'NO [!] (Read-Only key! Enable Spot & Margin Trading in API Management)'}")
+        print(f"  Withdrawals Allowed  : {'YES [!] (Disable withdrawals for safety!)' if key_withdraw_enabled else 'NO (Recommended: keep disabled for safety)'}")
         print(f"  Deposits Allowed     : {'YES' if can_deposit else 'NO'}")
 
         # List non-zero balances
@@ -133,39 +164,50 @@ def main():
                 locked = float(b['locked'])
                 print(f"  {b['asset']:<8}: Free = {free:<12.6f} | Locked = {locked:<12.6f}")
 
-        # Check BNB fee reserve on Live Spot
-        bnb_free = 0.0
-        for b in all_balances:
-            if b.get('asset') == 'BNB':
-                bnb_free = float(b.get('free', 0) or 0)
-                break
-        bnb_usdt = 0.0
-        if bnb_free > 0:
-            try:
-                bnb_px = float(client.get_symbol_ticker(symbol='BNBUSDT')['price'])
-                bnb_usdt = bnb_free * bnb_px
-            except Exception:
-                bnb_usdt = 0.0
-        min_bnb_usdt = float(getattr(cfg, 'MIN_BNB_FEE_RESERVE_USDT', 1.0) or 1.0)
+        # Check BNB fee reserve on Live Spot only (skip misleading warning on Spot Testnet)
         print("\n--- BNB Fee Reserve Check ---")
-        if bnb_free <= 0:
-            print("  [WARNING] ZERO BNB BALANCE (0.00 BNB)!")
-            print("            Without BNB, Binance deducts 0.10% fees from bought altcoins, creating")
-            print("            unsellable LOT_SIZE dust and forfeiting the 25% BNB fee discount.")
-            print("            Recommended: Keep ~$2-$5 of BNB in Spot and enable 'Use BNB to pay fees'.")
-        elif 0 < bnb_usdt < min_bnb_usdt:
-            print(f"  [WARNING] LOW BNB FEE RESERVE: {bnb_free:.6f} BNB (~${bnb_usdt:.2f} USDT < ${min_bnb_usdt:.2f})")
-            print("            Top up BNB soon so Spot fees do not fall back to base-asset deduction.")
+        if is_testnet:
+            print("  [i] Skipped on Spot Testnet.")
         else:
-            val_str = f" (~${bnb_usdt:.2f} USDT)" if bnb_usdt > 0 else ""
-            print(f"  [OK] BNB Fee Reserve: {bnb_free:.6f} BNB{val_str}")
+            bnb_free = 0.0
+            for b in all_balances:
+                if b.get('asset') == 'BNB':
+                    bnb_free = float(b.get('free', 0) or 0)
+                    break
+            bnb_usdt = 0.0
+            if bnb_free > 0:
+                try:
+                    bnb_px = float(client.get_symbol_ticker(symbol='BNBUSDT')['price'])
+                    bnb_usdt = bnb_free * bnb_px
+                except Exception:
+                    bnb_usdt = 0.0
+            min_bnb_usdt = float(getattr(cfg, 'MIN_BNB_FEE_RESERVE_USDT', 1.0) or 1.0)
+            if bnb_free <= 0:
+                print("  [WARNING] ZERO BNB BALANCE (0.00 BNB)!")
+                print("            Without BNB, Binance deducts 0.10% fees from bought altcoins, creating")
+                print("            unsellable LOT_SIZE dust and forfeiting the 25% BNB fee discount.")
+                print("            Recommended: Keep ~$2-$5 of BNB in Spot and enable 'Use BNB to pay fees'.")
+            elif 0 < bnb_usdt < min_bnb_usdt:
+                print(f"  [WARNING] LOW BNB FEE RESERVE: {bnb_free:.6f} BNB (~${bnb_usdt:.2f} USDT < ${min_bnb_usdt:.2f})")
+                print("            Top up BNB soon so Spot fees do not fall back to base-asset deduction.")
+            else:
+                val_str = f" (~${bnb_usdt:.2f} USDT)" if bnb_usdt > 0 else ""
+                print(f"  [OK] BNB Fee Reserve: {bnb_free:.6f} BNB{val_str}")
 
         print("\n" + "=" * 60)
-        if can_trade:
+        if spot_authorized:
             print("[SUCCESS] API Key is valid and authorized for automated Spot trading!")
+            print("=" * 60)
         else:
-            print("[WARNING] API Key connected, but SPOT TRADING is disabled on Binance.")
-        print("=" * 60)
+            if not acct_can_trade:
+                print("[FAIL] Account connected, but SPOT TRADING (canTrade) is disabled on Binance.")
+            elif key_perm_error:
+                print(f"[FAIL] Could not verify API key Spot trading permission: {key_perm_error}")
+            else:
+                print("[FAIL] API Key connected, but enableSpotAndMarginTrading=False (Read-Only key)!")
+                print("       Enable 'Spot & Margin Trading' in Binance API Management before running live.")
+            print("=" * 60)
+            sys.exit(1)
 
     except BinanceAPIException as e:
         print(f"\n[!] Binance API Error ({e.code}): {e.message}")

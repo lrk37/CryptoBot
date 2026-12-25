@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 
 NON_RETRYABLE_CODES = {
     -1002, -1013, -1102, -1111, -1116, -1117, -1121,
-    -2008, -2010, -2014, -2015, -2019, -2021, -2022,
+    -2008, -2010, -2011, -2013, -2014, -2015, -2019, -2021, -2022,
     -4003, -4014, -4046, -4047, -4048, -4061, -4067,
     -4120, -4130, -4131, -4164, -4168, -5022,
 }
@@ -104,6 +104,7 @@ class BinanceConnector:
 
         self._info_cache = {}
         self._info_cache_ts = {}
+        self._order_trades_cache: Dict[tuple, float] = {}
         self._cache_lock = threading.RLock()
         self._balance_cache = {}
         self._total_balance_cache = {}
@@ -156,11 +157,24 @@ class BinanceConnector:
             except BinanceAPIException as e:
                 status_code = getattr(e, 'status_code', None)
                 code = getattr(e, 'code', None)
-                if code == -1013 and 'symbol' in kwargs:
-                    # Exchange filter may have changed; evict cached symbol filters
-                    self._info_cache.pop(kwargs['symbol'], None)
-                    if hasattr(self, '_info_cache_ts'):
-                        self._info_cache_ts.pop(kwargs['symbol'], None)
+                if code == -1013:
+                    evict_sym = kwargs.get('symbol') or (
+                        kwargs.get('data', {}).get('symbol')
+                        if isinstance(kwargs.get('data'), dict)
+                        else None
+                    )
+                    if evict_sym:
+                        # Exchange filter may have changed; evict cached symbol filters
+                        lock = getattr(self, '_cache_lock', None)
+                        if lock:
+                            with lock:
+                                self._info_cache.pop(evict_sym, None)
+                                if hasattr(self, '_info_cache_ts'):
+                                    self._info_cache_ts.pop(evict_sym, None)
+                        else:
+                            self._info_cache.pop(evict_sym, None)
+                            if hasattr(self, '_info_cache_ts'):
+                                self._info_cache_ts.pop(evict_sym, None)
                 if status_code == 418:
                     log.error(f"[RATE LIMIT] Binance HTTP 418 IP ban response; aborting retries: {e}")
                     raise
@@ -199,7 +213,7 @@ class BinanceConnector:
 
     @property
     def last_oco_immediate_trigger(self) -> bool:
-        """True if the most recent Futures STOP_MARKET failed with -2021 (Order would immediately trigger)."""
+        """True if the most recent Spot OCO (-2010) or Futures STOP_MARKET (-2021) would immediately trigger/match."""
         return bool(getattr(self, '_last_oco_immediate_trigger', False))
 
     @staticmethod
@@ -234,6 +248,8 @@ class BinanceConnector:
         except BinanceAPIException as e:
             if getattr(e, 'code', None) == -2013:
                 return 'NOT_FOUND', None
+            if getattr(e, 'code', None) == -1021:
+                self._sync_time()
             return 'ERROR', None
         except Exception:
             return 'ERROR', None
@@ -306,11 +322,13 @@ class BinanceConnector:
 
         Prevents duplicate buys/sells if a network timeout occurs after Binance accepted the order,
         cancels open remainders on NEW/PENDING_NEW/PARTIALLY_FILLED before returning when possible,
-        and never submits a second order while an earlier order might still execute.
+        and NEVER re-submits `fn` while reconciliation returns state=='ERROR' (only re-submitting on
+        confirmed state=='NOT_FOUND' (-2013), because Binance Spot only enforces clientOrderId
+        uniqueness among open orders, not already-FILLED market orders).
         """
         self._last_order_unsent = False
-        retries = getattr(self.cfg, 'MAX_RETRIES', 3)
-        delay = getattr(self.cfg, 'RETRY_DELAY', 2)
+        retries = max(1, int(getattr(self.cfg, 'MAX_RETRIES', 3) or 3))
+        delay = float(getattr(self.cfg, 'RETRY_DELAY', 2) or 0)
         pinned_oid = client_oid is not None
         if not client_oid:
             client_oid = self._new_client_order_id(symbol, side)
@@ -318,6 +336,21 @@ class BinanceConnector:
         call_kwargs = dict(kwargs)
         if self.is_futures or 'type' in call_kwargs:
             call_kwargs.setdefault('side', side)
+
+        def _reconcile_until_known(remaining_checks: int):
+            """Retry reconciliation ONLY while state == 'ERROR'; never re-call `fn` on unknown state."""
+            checks = max(1, remaining_checks)
+            for r in range(checks):
+                st, ex = self.reconcile_client_order_strict(symbol, client_oid)
+                if st != 'ERROR':
+                    return st, ex
+                if r < checks - 1:
+                    log.warning(
+                        f"[ORDER RECONCILE RETRY] {symbol} {side} {client_oid} state=ERROR "
+                        f"(attempt {r + 1}/{checks}); retrying reconciliation only without re-submitting"
+                    )
+                    time.sleep(delay * (r + 1))
+            return 'ERROR', None
 
         for i in range(retries):
             try:
@@ -346,12 +379,17 @@ class BinanceConnector:
                     self._sync_time()
                 if code in NON_RETRYABLE_CODES:
                     if code == -2010:
-                        state, existing = self.reconcile_client_order_strict(symbol, client_oid)
+                        msg = str(getattr(e, 'message', '') or str(e)).lower()
+                        state, existing = _reconcile_until_known(retries - i if 'duplicate' in msg else 1)
                         if state == 'FOUND' and existing is not None:
                             return existing
+                        if state == 'ERROR' and 'duplicate' in msg:
+                            self._last_order_unsent = False
+                            raise
                     self._last_order_unsent = True
                     raise
-                state, existing = self.reconcile_client_order_strict(symbol, client_oid)
+
+                state, existing = _reconcile_until_known(retries - i)
                 if state == 'FOUND' and existing is not None:
                     exec_qty = float(existing.get('executedQty', 0) or 0)
                     status = str(existing.get('status', '')).upper()
@@ -368,13 +406,23 @@ class BinanceConnector:
                     if pinned_oid:
                         return existing
                     client_oid = self._new_client_order_id(symbol, side)
-                elif state == 'NOT_FOUND' and i == retries - 1:
-                    self._last_order_unsent = True
+                elif state == 'NOT_FOUND':
+                    if i == retries - 1:
+                        self._last_order_unsent = True
+                        raise
+                else:
+                    # state == 'ERROR' after all reconciliation retries: NEVER re-call `fn`!
+                    log.error(
+                        f"[ORDER UNVERIFIED] {symbol} {side} {client_oid} reconciliation remained ERROR; "
+                        f"refusing to re-submit to prevent Spot double-execution"
+                    )
+                    self._last_order_unsent = False
+                    raise
                 if i == retries - 1:
                     raise
                 time.sleep(delay * (i + 1))
             except Exception:
-                state, existing = self.reconcile_client_order_strict(symbol, client_oid)
+                state, existing = _reconcile_until_known(retries - i)
                 if state == 'FOUND' and existing is not None:
                     exec_qty = float(existing.get('executedQty', 0) or 0)
                     status = str(existing.get('status', '')).upper()
@@ -389,8 +437,18 @@ class BinanceConnector:
                     if pinned_oid:
                         return existing
                     client_oid = self._new_client_order_id(symbol, side)
-                elif state == 'NOT_FOUND' and i == retries - 1:
-                    self._last_order_unsent = True
+                elif state == 'NOT_FOUND':
+                    if i == retries - 1:
+                        self._last_order_unsent = True
+                        raise
+                else:
+                    # state == 'ERROR' after all reconciliation retries: NEVER re-call `fn`!
+                    log.error(
+                        f"[ORDER UNVERIFIED] {symbol} {side} {client_oid} reconciliation remained ERROR "
+                        f"after timeout; refusing to re-submit to prevent Spot double-execution"
+                    )
+                    self._last_order_unsent = False
+                    raise
                 if i == retries - 1:
                     raise
                 time.sleep(delay * (i + 1))
@@ -745,16 +803,81 @@ class BinanceConnector:
             return {'ok': False, 'bnb_free': bnb_free, 'bnb_usdt': bnb_usdt, 'reason': 'LOW_BNB'}
         return {'ok': True, 'bnb_free': bnb_free, 'bnb_usdt': bnb_usdt, 'reason': 'OK'}
 
+    def _query_order_base_commission(self, symbol: str, order_id, executed_qty_key: str) -> float:
+        """Query `get_my_trades(symbol, orderId=...)` (cached & guarded) to sum base-asset commission."""
+        if order_id is None or not hasattr(self.client, 'get_my_trades'):
+            return 0.0
+        base = symbol.removesuffix('USDT')
+        cache_key = (symbol, str(order_id), str(executed_qty_key))
+        lock = getattr(self, '_cache_lock', None)
+        trades_cache = getattr(self, '_order_trades_cache', None)
+        if trades_cache is None:
+            trades_cache = {}
+            self._order_trades_cache = trades_cache
+
+        if lock:
+            with lock:
+                if cache_key in trades_cache:
+                    return trades_cache[cache_key]
+        elif cache_key in trades_cache:
+            return trades_cache[cache_key]
+
+        try:
+            oid_param = int(order_id) if str(order_id).isdigit() else order_id
+        except (TypeError, ValueError):
+            oid_param = order_id
+
+        try:
+            trades = self._retry(self.client.get_my_trades, symbol=symbol, orderId=oid_param)
+        except Exception as e:
+            log.warning(f"[MY_TRADES] Failed fetching trade fees for {symbol} orderId={order_id}: {e}")
+            return 0.0
+
+        fee_base = 0.0
+        if isinstance(trades, list):
+            for t in trades:
+                if not isinstance(t, dict):
+                    continue
+                t_oid = t.get('orderId')
+                if t_oid is not None and str(t_oid) != str(order_id):
+                    continue
+                if t.get('commissionAsset') == base:
+                    fee_base += float(t.get('commission', 0) or 0)
+
+        if lock:
+            with lock:
+                if len(trades_cache) >= 256:
+                    trades_cache.clear()
+                trades_cache[cache_key] = fee_base
+        else:
+            if len(trades_cache) >= 256:
+                trades_cache.clear()
+            trades_cache[cache_key] = fee_base
+        return fee_base
+
     def net_executed_qty(self, order, symbol):
-        """Executed base quantity minus any commission taken in the base asset = what you actually hold."""
+        """Executed base quantity minus any commission taken in the base asset = what you actually hold.
+
+        When `fills` is absent (e.g. LIMIT_MAKER fills polled via get_order or reconciled orders),
+        queries `get_my_trades(symbol, orderId=...)` (cached/guarded) so 0-BNB Spot sells never
+        overstate held balance and fail with INSUFFICIENT_BALANCE.
+        """
         if not order:
             return 0.0
         executed = float(order.get('executedQty', 0) or 0)
+        if executed <= 0:
+            return 0.0
         base = symbol.removesuffix('USDT')
+        fills = order.get('fills')
         fee_base = 0.0
-        for f in order.get('fills') or []:
-            if f.get('commissionAsset') == base:
-                fee_base += float(f.get('commission', 0) or 0)
+        if fills:
+            for f in fills:
+                if f.get('commissionAsset') == base:
+                    fee_base += float(f.get('commission', 0) or 0)
+        else:
+            order_id = order.get('orderId')
+            if order_id is not None:
+                fee_base = self._query_order_base_commission(symbol, order_id, str(order.get('executedQty', '')))
         return max(executed - fee_base, 0.0)
 
     def get_portfolio_value(self, symbols=None, quantities=None, fallback_prices=None):
@@ -920,6 +1043,7 @@ class BinanceConnector:
         return s or '0'
 
     def _round_lot_decimal(self, symbol, quantity) -> Decimal:
+        """Round down to the coarser of LOT_SIZE and non-zero MARKET_LOT_SIZE stepSize."""
         try:
             d_qty = Decimal(str(quantity))
         except (InvalidOperation, ValueError):
@@ -929,18 +1053,17 @@ class BinanceConnector:
         info = self._get_symbol_info(symbol)
         if not info:
             return d_qty
-        step_str = None
+        max_step = Decimal('0')
         for f in info.get('filters', []):
-            if f.get('filterType') == 'LOT_SIZE':
-                step_str = str(f.get('stepSize', '0'))
-                break
-        if step_str:
-            try:
-                d_step = Decimal(step_str).normalize()
-                if d_step > 0:
-                    return (d_qty / d_step).to_integral_value(rounding=ROUND_DOWN) * d_step
-            except (InvalidOperation, ValueError, ZeroDivisionError):
-                pass
+            if f.get('filterType') in ('LOT_SIZE', 'MARKET_LOT_SIZE'):
+                try:
+                    st = Decimal(str(f.get('stepSize', '0'))).normalize()
+                    if st > max_step:
+                        max_step = st
+                except (InvalidOperation, ValueError):
+                    pass
+        if max_step > 0:
+            return (d_qty / max_step).to_integral_value(rounding=ROUND_DOWN) * max_step
         return d_qty
 
     def _round_lot(self, symbol, quantity):
@@ -992,19 +1115,35 @@ class BinanceConnector:
         info = self._get_symbol_info(symbol)
         if not info:
             return 0.0
+        min_q = 0.0
         for f in info.get('filters', []):
-            if f.get('filterType') == 'LOT_SIZE':
-                return float(f.get('minQty', 0))
-        return 0.0
+            if f.get('filterType') in ('LOT_SIZE', 'MARKET_LOT_SIZE'):
+                try:
+                    q = float(f.get('minQty', 0) or 0)
+                    if q > min_q:
+                        min_q = q
+                except (TypeError, ValueError):
+                    pass
+        return min_q
 
-    def _get_min_notional(self, symbol):
+    def get_min_notional(self, symbol: str) -> float:
+        """Return Binance NOTIONAL / MIN_NOTIONAL filter value for `symbol` (fallback 5.0)."""
         info = self._get_symbol_info(symbol)
         if not info:
-            return 11.0
+            return 5.0
         for f in info.get('filters', []):
-            if f.get('filterType') in ('MIN_NOTIONAL', 'NOTIONAL'):
-                return float(f.get('minNotional', f.get('notional', 11.0)))
-        return 11.0
+            if f.get('filterType') in ('NOTIONAL', 'MIN_NOTIONAL'):
+                val = f.get('minNotional', f.get('notional'))
+                try:
+                    fval = float(val)
+                    if fval > 0:
+                        return fval
+                except (TypeError, ValueError):
+                    pass
+        return 5.0
+
+    def _get_min_notional(self, symbol: str) -> float:
+        return self.get_min_notional(symbol)
 
     def is_sellable_qty(self, symbol: str, quantity: float, ref_price: float = 0.0) -> bool:
         """Return True if `quantity` satisfies Binance LOT_SIZE stepSize/minQty and MIN_NOTIONAL."""
@@ -1092,8 +1231,38 @@ class BinanceConnector:
             )
         except (BinanceAPIException, BinanceOrderException) as e:
             code = getattr(e, 'code', None)
-            if code == -2010:
-                # Ask crossed our bid or post-only rejected -> rotate OID safely and buy immediately at market
+            msg = str(getattr(e, 'message', '') or str(e)).lower()
+            is_post_only_reject = (
+                code == -2010
+                and ('immediately match' in msg or 'maker' in msg or 'post only' in msg or 'post-only' in msg)
+            )
+            is_duplicate_oid = (code == -2010 and 'duplicate' in msg)
+
+            if isinstance(e, BinanceOrderException):
+                self.last_entry_error = f"Entry LIMIT_MAKER order rejected on {symbol}: {e}"
+                log.error(f"[BUY MAKER REJECTED] {symbol}: {e}")
+                self._last_order_unsent = True
+                return None
+
+            if code == -1021:
+                log.warning(f"[BUY MAKER] {symbol} -1021 timestamp error; re-syncing clock before reconciling")
+                self._sync_time()
+                st_1021, rec_1021 = self.reconcile_client_order_strict(symbol, lm_oid)
+                if st_1021 == 'FOUND' and rec_1021 is not None:
+                    return rec_1021
+                if st_1021 == 'ERROR' and hasattr(self.client, 'get_order'):
+                    log.warning(f"[BUY MAKER] {symbol} could not verify {lm_oid} after -1021; aborting fallback")
+                    return None
+                mkt_oid = self._new_client_order_id(symbol, 'BUY')
+                if on_oid_update and not on_oid_update(mkt_oid):
+                    log.error(f"[BUY MAKER] Failed persisting rotated client_oid for {symbol}; aborting fallback")
+                    self._last_order_unsent = True
+                    return None
+                log.info(f"[BUY MAKER -> MARKET] {symbol} clock synced after -1021; executing market buy")
+                return self._market_buy_quote(symbol, usdt_amount, client_oid=mkt_oid)
+
+            if is_post_only_reject:
+                # Confirmed post-only reject (never entered book) -> safe to rotate OID and buy at market
                 mkt_oid = self._new_client_order_id(symbol, 'BUY')
                 if on_oid_update and not on_oid_update(mkt_oid):
                     log.error(f"[BUY MAKER] Failed persisting rotated client_oid for {symbol}; aborting fallback")
@@ -1101,21 +1270,59 @@ class BinanceConnector:
                     return None
                 log.info(f"[BUY MAKER -> MARKET] {symbol} post-only crossed (-2010); executing immediate market buy")
                 return self._market_buy_quote(symbol, usdt_amount, client_oid=mkt_oid)
-            log.warning(f"[BUY MAKER] {symbol} LIMIT_MAKER rejected ({e}); falling back to market buy")
-            mkt_oid = self._new_client_order_id(symbol, 'BUY')
-            if on_oid_update and not on_oid_update(mkt_oid):
+
+            if is_duplicate_oid:
+                # Duplicate clientOrderId: lm_oid already exists on Binance — NEVER erase lm_oid or market-fallback!
+                log.warning(f"[BUY MAKER DUPLICATE] {symbol} ({lm_oid}) returned -2010 duplicate; reconciling")
+                state_dup, rec_dup = self.reconcile_client_order_strict(symbol, lm_oid)
+                if state_dup == 'FOUND' and rec_dup is not None:
+                    return rec_dup
+                if state_dup == 'NOT_FOUND':
+                    self.last_entry_error = f"Entry LIMIT_MAKER duplicate error on {symbol}: {e}"
+                    self._last_order_unsent = True
+                return None
+
+            if code in NON_RETRYABLE_CODES:
+                # Permanent reject (e.g. -2010 insufficient balance, -1013 filter, -1111 precision)
+                if code == -2010 and 'insufficient balance' not in msg:
+                    state_chk, rec_chk = self.reconcile_client_order_strict(symbol, lm_oid)
+                    if state_chk == 'FOUND' and rec_chk is not None:
+                        return rec_chk
+                    if state_chk == 'ERROR' and hasattr(self.client, 'get_order'):
+                        log.warning(f"[BUY MAKER] {symbol} -2010 could not verify {lm_oid} absent; preserving pending lock")
+                        return None
+                self.last_entry_error = f"Entry LIMIT_MAKER rejected on {symbol}: {e}"
+                log.error(f"[BUY MAKER REJECTED] {symbol}: {e}")
                 self._last_order_unsent = True
                 return None
-            return self._market_buy_quote(symbol, usdt_amount, client_oid=mkt_oid)
+
+            # Ambiguous / transient Binance error (-1001, HTTP 503/502, -1003):
+            # Order MAY have been accepted — NEVER erase lm_oid or market-fallback; reconcile first!
+            log.warning(f"[BUY MAKER AMBIGUOUS] {symbol} returned {e}; reconciling {lm_oid} before any fallback")
+            state_amb, rec_amb = self.reconcile_client_order_strict(symbol, lm_oid)
+            if state_amb == 'FOUND' and rec_amb is not None:
+                return rec_amb
+            if state_amb == 'NOT_FOUND':
+                self.last_entry_error = f"Entry LIMIT_MAKER failed on {symbol}: {e}"
+                self._last_order_unsent = True
+            return None
         except Exception as e:
             log.warning(f"[BUY MAKER] {symbol} submission error ({e}); reconciling before any fallback")
             lm_order = None
 
-        if isinstance(lm_order, dict) and str(lm_order.get('status', '')).upper() == 'FILLED':
-            lm_order.setdefault('clientOrderId', lm_oid)
-            self.invalidate_balance_cache()
-            log.info(f"[BUY MAKER FILLED] {symbol} filled immediately as maker @ {bid_str}")
-            return lm_order
+        if isinstance(lm_order, dict):
+            st0 = str(lm_order.get('status', '')).upper()
+            if st0 == 'FILLED':
+                lm_order.setdefault('clientOrderId', lm_oid)
+                self.invalidate_balance_cache()
+                log.info(f"[BUY MAKER FILLED] {symbol} filled immediately as maker @ {bid_str}")
+                return lm_order
+            if st0 in ('EXPIRED', 'CANCELED', 'REJECTED', 'EXPIRED_IN_MATCH') and float(lm_order.get('executedQty', 0) or 0) <= 0:
+                mkt_oid = self._new_client_order_id(symbol, 'BUY')
+                if on_oid_update and not on_oid_update(mkt_oid):
+                    self._last_order_unsent = True
+                    return None
+                return self._market_buy_quote(symbol, usdt_amount, client_oid=mkt_oid)
 
         # Poll briefly in 2s slices so fast fills return without waiting the full window
         deadline = time.time() + wait_sec
@@ -1137,6 +1344,10 @@ class BinanceConnector:
 
         # Window elapsed: cancel remainder and strictly verify terminal state before considering market fallback
         state, final_lm = self.reconcile_client_order_strict(symbol, lm_oid)
+        if state == 'NOT_FOUND':
+            log.warning(f"[BUY MAKER NOT_FOUND] {symbol} {lm_oid} confirmed absent (-2013) after submission error")
+            self._last_order_unsent = True
+            return None
         if state != 'FOUND' or not final_lm or not self.is_order_terminal(final_lm):
             log.warning(f"[BUY MAKER UNRESOLVED] {symbol} {lm_oid} state={state}; deferring to pending_buy reconciliation")
             return final_lm
@@ -1145,20 +1356,56 @@ class BinanceConnector:
         exec_quote = float(final_lm.get('cummulativeQuoteQty', 0) or 0)
         if exec_qty > 0:
             self.invalidate_balance_cache()
-            if exec_quote >= min_notional or self.is_sellable_qty(symbol, exec_qty, best_bid):
-                log.info(f"[BUY MAKER PARTIAL/FULL] {symbol} filled {exec_qty} (${exec_quote:.2f}) as maker")
+            lm_px = self.avg_fill_price(final_lm) or best_bid
+            lm_quote = exec_quote if exec_quote > 0 else (exec_qty * lm_px)
+            if lm_quote >= min_notional and self.is_sellable_qty(symbol, exec_qty, lm_px):
+                log.info(f"[BUY MAKER PARTIAL/FULL] {symbol} filled {exec_qty} (${lm_quote:.2f}) as maker")
                 return final_lm
-            # Tiny dust maker fill (< min_notional): top up remainder at market if >= min_notional
-            rem_usdt = math.floor((usdt_amount - exec_quote) * 100) / 100
+            # Tiny dust maker fill (< min_notional or < min_qty): top up remainder at market if >= min_notional
+            rem_usdt = math.floor((usdt_amount - lm_quote) * 100) / 100
             if rem_usdt >= min_notional:
                 mkt_oid = self._new_client_order_id(symbol, 'BUY')
                 if not on_oid_update or on_oid_update(mkt_oid):
                     top_up = self._market_buy_quote(symbol, rem_usdt, client_oid=mkt_oid)
                     if isinstance(top_up, dict) and float(top_up.get('executedQty', 0) or 0) > 0:
+                        tu_qty = float(top_up.get('executedQty', 0) or 0)
+                        tu_px = self.avg_fill_price(top_up) or lm_px
+                        tu_quote = float(top_up.get('cummulativeQuoteQty', 0) or 0)
+                        if tu_quote <= 0:
+                            tu_quote = tu_qty * tu_px
+                        tot_qty = exec_qty + tu_qty
+                        tot_quote = lm_quote + tu_quote
+                        w_avg = (tot_quote / tot_qty) if tot_qty > 0 else tu_px
+
+                        # Preserve exact weighted avg fill price & base commission across BOTH legs
+                        base = symbol.removesuffix('USDT')
+                        lm_net = self.net_executed_qty(final_lm, symbol)
+                        lm_fee_base = max(exec_qty - lm_net, 0.0)
+                        tu_net = self.net_executed_qty(top_up, symbol)
+                        tu_fee_base = max(tu_qty - tu_net, 0.0)
+
+                        lm_fills = list(final_lm.get('fills') or [])
+                        if not lm_fills:
+                            lm_fills = [{
+                                'price': str(lm_px),
+                                'qty': str(exec_qty),
+                                'commission': str(lm_fee_base),
+                                'commissionAsset': base if lm_fee_base > 0 else 'USDT',
+                            }]
+                        tu_fills = list(top_up.get('fills') or [])
+                        if not tu_fills:
+                            tu_fills = [{
+                                'price': str(tu_px),
+                                'qty': str(tu_qty),
+                                'commission': str(tu_fee_base),
+                                'commissionAsset': base if tu_fee_base > 0 else 'USDT',
+                            }]
+
                         merged = dict(top_up)
-                        merged['executedQty'] = str(exec_qty + float(top_up.get('executedQty', 0) or 0))
-                        merged['cummulativeQuoteQty'] = str(exec_quote + float(top_up.get('cummulativeQuoteQty', 0) or 0))
-                        merged['fills'] = list(final_lm.get('fills') or []) + list(top_up.get('fills') or [])
+                        merged['executedQty'] = str(tot_qty)
+                        merged['cummulativeQuoteQty'] = str(tot_quote)
+                        merged['avgPrice'] = str(w_avg)
+                        merged['fills'] = lm_fills + tu_fills
                         return merged
             return final_lm
 
@@ -1239,21 +1486,17 @@ class BinanceConnector:
 
     def market_sell(self, symbol, quantity, client_oid: str = None):
         self._last_order_unsent = False
-        sell_target = quantity
-        qty = self._round_lot(symbol, sell_target)
+        qty = self._round_lot(symbol, quantity)
         if qty <= 0:
+            log.warning(f"{symbol}: rounded sell qty is 0 (requested={quantity}); aborting market sell")
             self._last_order_unsent = True
             return None
         min_qty = self._get_min_qty(symbol)
         if qty < min_qty:
-            log.warning(f"{symbol}: sell qty {qty} below minQty {min_qty}, checking actual balance capped to {quantity}")
-            sell_target = min(self.get_asset_balance_fresh(symbol), quantity)
-            qty = self._round_lot(symbol, sell_target)
-            if qty < min_qty:
-                log.error(f"{symbol}: capped sell balance {sell_target} (qty={qty}) is below minQty {min_qty}")
-                self._last_order_unsent = True
-                return None
-        qty_str = self._format_qty(symbol, sell_target)
+            log.error(f"{symbol}: sell qty {qty} (requested={quantity}) is below minQty {min_qty}; unsellable dust")
+            self._last_order_unsent = True
+            return None
+        qty_str = self._format_qty(symbol, quantity)
         log.info(f"[SELL] {qty_str} {symbol}")
         try:
             order = self._submit_order_idempotent(
@@ -1268,6 +1511,206 @@ class BinanceConnector:
         except Exception as e:
             log.error(f"Sell order failed {symbol}: {e}")
             return None
+
+    def close_position_maker_with_fallback(
+        self, symbol: str, quantity: float, side: str = 'LONG',
+        client_oid: str = None, on_oid_update=None,
+    ):
+        """Post-only Spot LIMIT_MAKER sell chase at best_ask for NON-URGENT exits (saves fees & spread).
+
+        Waits MAKER_EXIT_WAIT_SEC (default 5s), reconciles/cancels, and falls back cleanly to `market_sell`
+        if post-only rejected (-2010), unfilled on timeout, or partially filled with a sellable remainder.
+        """
+        self._last_order_unsent = False
+        qty = self._round_lot(symbol, quantity)
+        min_qty = self._get_min_qty(symbol)
+        if qty <= 0 or qty < min_qty:
+            log.error(f"[SPOT MAKER CLOSE] {symbol} qty={qty} (requested={quantity}) below minQty={min_qty}")
+            self._last_order_unsent = True
+            return None
+
+        if not hasattr(self.client, 'create_order') or not hasattr(self.market_client, 'get_order_book'):
+            return self.market_sell(symbol, qty, client_oid=client_oid)
+
+        try:
+            book = self._retry(self.market_client.get_order_book, symbol=symbol, limit=5)
+            best_ask = float(book['asks'][0][0]) if (book and book.get('asks')) else 0.0
+        except Exception:
+            best_ask = 0.0
+
+        if best_ask <= 0:
+            return self.market_sell(symbol, qty, client_oid=client_oid)
+
+        min_notional = self.get_min_notional(symbol)
+        if (qty * best_ask) < min_notional:
+            log.warning(
+                f"[SPOT MAKER CLOSE] {symbol} notional ${qty * best_ask:.2f} < minNotional ${min_notional:.2f}; "
+                f"falling back to market_sell"
+            )
+            return self.market_sell(symbol, qty, client_oid=client_oid)
+
+        qty_str = self._format_qty(symbol, qty)
+        ask_str = self._format_price(symbol, best_ask)
+        lm_oid = client_oid or self._new_client_order_id(symbol, 'SELL')
+        wait_sec = max(1.0, min(float(getattr(self.cfg, 'MAKER_EXIT_WAIT_SEC', 5.0) or 5.0), 15.0))
+
+        log.info(f"[SPOT MAKER CLOSE] Posting LIMIT_MAKER SELL {qty_str} {symbol} @ ask={ask_str} (wait={wait_sec:.0f}s)")
+        try:
+            lm_order = self.client.create_order(
+                symbol=symbol,
+                side='SELL',
+                type='LIMIT_MAKER',
+                quantity=qty_str,
+                price=ask_str,
+                newClientOrderId=lm_oid,
+            )
+        except (BinanceAPIException, BinanceOrderException) as e:
+            code = getattr(e, 'code', None)
+            msg = str(getattr(e, 'message', '') or str(e)).lower()
+            is_post_only_reject = (
+                code == -2010
+                and ('immediately match' in msg or 'maker' in msg or 'post only' in msg or 'post-only' in msg)
+            )
+            is_duplicate_oid = (code == -2010 and 'duplicate' in msg)
+
+            if isinstance(e, BinanceOrderException):
+                log.error(f"[SPOT MAKER CLOSE REJECTED] {symbol}: {e}")
+                self._last_order_unsent = True
+                return None
+
+            if code == -1021:
+                log.warning(f"[SPOT MAKER CLOSE] {symbol} -1021 timestamp error; re-syncing clock")
+                self._sync_time()
+                st_1021, rec_1021 = self.reconcile_client_order_strict(symbol, lm_oid)
+                if st_1021 == 'FOUND' and rec_1021 is not None:
+                    return rec_1021
+                if st_1021 == 'ERROR' and hasattr(self.client, 'get_order'):
+                    return None
+                mkt_oid = self._new_client_order_id(symbol, 'SELL')
+                if on_oid_update and not on_oid_update(mkt_oid):
+                    self._last_order_unsent = True
+                    return None
+                return self.market_sell(symbol, qty, client_oid=mkt_oid)
+
+            if is_post_only_reject:
+                mkt_oid = self._new_client_order_id(symbol, 'SELL')
+                if on_oid_update and not on_oid_update(mkt_oid):
+                    self._last_order_unsent = True
+                    return None
+                log.info(f"[SPOT MAKER CLOSE -> MARKET] {symbol} post-only crossed (-2010); selling at market")
+                return self.market_sell(symbol, qty, client_oid=mkt_oid)
+
+            if is_duplicate_oid:
+                log.warning(f"[SPOT MAKER CLOSE DUPLICATE] {symbol} ({lm_oid}) -2010 duplicate; reconciling")
+                st_dup, rec_dup = self.reconcile_client_order_strict(symbol, lm_oid)
+                if st_dup == 'FOUND' and rec_dup is not None:
+                    return rec_dup
+                if st_dup == 'NOT_FOUND':
+                    self._last_order_unsent = True
+                return None
+
+            if code in NON_RETRYABLE_CODES:
+                if code == -2010 and 'insufficient balance' not in msg:
+                    st_chk, rec_chk = self.reconcile_client_order_strict(symbol, lm_oid)
+                    if st_chk == 'FOUND' and rec_chk is not None:
+                        return rec_chk
+                    if st_chk == 'ERROR' and hasattr(self.client, 'get_order'):
+                        return None
+                log.error(f"[SPOT MAKER CLOSE REJECTED] {symbol}: {e}")
+                self._last_order_unsent = True
+                return None
+
+            log.warning(f"[SPOT MAKER CLOSE AMBIGUOUS] {symbol} returned {e}; reconciling {lm_oid}")
+            st_amb, rec_amb = self.reconcile_client_order_strict(symbol, lm_oid)
+            if st_amb == 'FOUND' and rec_amb is not None:
+                return rec_amb
+            if st_amb == 'NOT_FOUND':
+                self._last_order_unsent = True
+            return None
+        except Exception as e:
+            log.warning(f"[SPOT MAKER CLOSE] {symbol} submission error ({e}); reconciling before any fallback")
+            lm_order = None
+
+        if isinstance(lm_order, dict):
+            st0 = str(lm_order.get('status', '')).upper()
+            if st0 == 'FILLED':
+                lm_order.setdefault('clientOrderId', lm_oid)
+                self.invalidate_balance_cache()
+                return lm_order
+            if st0 in ('EXPIRED', 'CANCELED', 'REJECTED', 'EXPIRED_IN_MATCH') and float(lm_order.get('executedQty', 0) or 0) <= 0:
+                mkt_oid = self._new_client_order_id(symbol, 'SELL')
+                if on_oid_update and not on_oid_update(mkt_oid):
+                    self._last_order_unsent = True
+                    return None
+                return self.market_sell(symbol, qty, client_oid=mkt_oid)
+
+        deadline = time.time() + wait_sec
+        while time.time() < deadline:
+            time.sleep(min(1.5, max(0.1, deadline - time.time())))
+            try:
+                polled = self.client.get_order(symbol=symbol, origClientOrderId=lm_oid)
+                if isinstance(polled, dict):
+                    st = str(polled.get('status', '')).upper()
+                    if st == 'FILLED':
+                        polled.setdefault('clientOrderId', lm_oid)
+                        self.invalidate_balance_cache()
+                        return polled
+                    if st in TERMINAL_ORDER_STATUSES:
+                        break
+            except Exception:
+                pass
+
+        state, final_lm = self.reconcile_client_order_strict(symbol, lm_oid)
+        if state == 'NOT_FOUND':
+            mkt_oid = self._new_client_order_id(symbol, 'SELL')
+            if on_oid_update and not on_oid_update(mkt_oid):
+                self._last_order_unsent = True
+                return None
+            return self.market_sell(symbol, qty, client_oid=mkt_oid)
+        if state != 'FOUND' or not final_lm or not self.is_order_terminal(final_lm):
+            return final_lm
+
+        exec_qty = float(final_lm.get('executedQty', 0) or 0)
+        rem_qty = self._round_lot(symbol, max(0.0, qty - exec_qty))
+        if exec_qty > 0:
+            self.invalidate_balance_cache()
+            if not self.is_sellable_qty(symbol, rem_qty, best_ask):
+                return final_lm
+            mkt_oid = self._new_client_order_id(symbol, 'SELL')
+            if on_oid_update and not on_oid_update(mkt_oid):
+                return final_lm
+            tail = self.market_sell(symbol, rem_qty, client_oid=mkt_oid)
+            if isinstance(tail, dict) and float(tail.get('executedQty', 0) or 0) > 0:
+                p1 = self.avg_fill_price(final_lm) or best_ask
+                q1_quote = float(final_lm.get('cummulativeQuoteQty', 0) or 0) or (exec_qty * p1)
+                q2 = float(tail.get('executedQty', 0) or 0)
+                p2 = self.avg_fill_price(tail) or p1
+                q2_quote = float(tail.get('cummulativeQuoteQty', 0) or 0) or (q2 * p2)
+                tot_q = exec_qty + q2
+                tot_quote = q1_quote + q2_quote
+                w_avg = (tot_quote / tot_q) if tot_q > 0 else p2
+
+                lm_fills = list(final_lm.get('fills') or [])
+                if not lm_fills:
+                    lm_fills = [{'price': str(p1), 'qty': str(exec_qty), 'commission': '0', 'commissionAsset': 'USDT'}]
+                tail_fills = list(tail.get('fills') or [])
+                if not tail_fills:
+                    tail_fills = [{'price': str(p2), 'qty': str(q2), 'commission': '0', 'commissionAsset': 'USDT'}]
+
+                merged = dict(tail)
+                merged['executedQty'] = str(tot_q)
+                merged['cummulativeQuoteQty'] = str(tot_quote)
+                merged['avgPrice'] = str(w_avg)
+                merged['fills'] = lm_fills + tail_fills
+                return merged
+            return final_lm
+
+        mkt_oid = self._new_client_order_id(symbol, 'SELL')
+        if on_oid_update and not on_oid_update(mkt_oid):
+            self._last_order_unsent = True
+            return None
+        log.info(f"[SPOT MAKER CLOSE -> MARKET] {symbol} unfilled after {wait_sec:.0f}s; selling at market")
+        return self.market_sell(symbol, qty, client_oid=mkt_oid)
 
     def avg_fill_price(self, order):
         if not order:
@@ -1290,6 +1733,37 @@ class BinanceConnector:
             if e_qty > 0:
                 return c_quote / e_qty
         return float(order.get('price', 0.0) or order.get('stopPrice', 0.0) or 0.0)
+
+    def cancel_oco_order(self, symbol: str, order_list_id) -> bool:
+        """Cancel a specific Spot OCO order list by orderListId without touching unrelated manual orders.
+
+        Treats -2011 (Unknown order) and -2013 (Order does not exist) as already closed (True).
+        """
+        if order_list_id is None:
+            return True
+        try:
+            lid = int(order_list_id)
+        except (TypeError, ValueError):
+            log.warning(f"[OCO CANCEL] Invalid Spot orderListId={order_list_id!r} for {symbol}; falling back to cancel_open_orders")
+            return self.cancel_open_orders(symbol)
+        try:
+            if hasattr(self.client, 'v3_delete_order_list'):
+                self._retry(self.client.v3_delete_order_list, symbol=symbol, orderListId=lid)
+            elif type(self.client).__module__.startswith('binance.') and hasattr(self.client, '_delete'):
+                self._retry(self.client._delete, 'orderList', True, data={'symbol': symbol, 'orderListId': lid})
+            else:
+                return self.cancel_open_orders(symbol)
+            log.info(f"[OCO CANCEL] Cancelled Spot OCO orderListId={lid} for {symbol}")
+            return True
+        except BinanceAPIException as e:
+            if getattr(e, 'code', None) in (-2011, -2013):
+                log.info(f"[OCO CANCEL] Spot OCO orderListId={lid} for {symbol} already closed ({e.code})")
+                return True
+            log.warning(f"[OCO CANCEL] Failed cancelling Spot OCO orderListId={lid} for {symbol}: {e}")
+            return False
+        except Exception as e:
+            log.warning(f"[OCO CANCEL] Failed cancelling Spot OCO orderListId={lid} for {symbol}: {e}")
+            return False
 
     def cancel_open_orders(self, symbol):
         """Cancel all open orders for a symbol (e.g. before closing a position or syncing OCO).
@@ -1519,13 +1993,44 @@ class BinanceConnector:
                 pass
         return {'status': 'NOT_FOUND', 'order_list_id': order_list_id, 'qty': 0.0}
 
+    def _reconcile_oco_by_client_id(self, symbol: str, list_client_oid: str):
+        """Reconcile a Spot OCO order list by origClientOrderId after timeout/ambiguous error."""
+        if not list_client_oid:
+            return None
+        try:
+            if hasattr(self.client, 'v3_get_order_list'):
+                ol = self._retry(self.client.v3_get_order_list, origClientOrderId=list_client_oid)
+            elif hasattr(self.client, '_get'):
+                ol = self._retry(self.client._get, 'orderList', True, data={'origClientOrderId': list_client_oid})
+            elif hasattr(self.client, 'get_order_list'):
+                ol = self._retry(self.client.get_order_list, origClientOrderId=list_client_oid)
+            else:
+                return None
+            if isinstance(ol, dict) and ol.get('orderListId') is not None:
+                log.warning(
+                    f"[OCO RECONCILED] {symbol} found existing OCO orderListId={ol.get('orderListId')} "
+                    f"for listClientOrderId={list_client_oid}"
+                )
+                return ol
+        except BinanceAPIException as e:
+            if getattr(e, 'code', None) == -2013:
+                return None
+            log.warning(f"[OCO RECONCILE] Lookup failed for {symbol} ({list_client_oid}): {e}")
+        except Exception as e:
+            log.warning(f"[OCO RECONCILE] Lookup failed for {symbol} ({list_client_oid}): {e}")
+        return None
+
     def create_oco_sell(self, symbol, quantity, take_profit, stop_loss):
         """Place an OCO (One-Cancels-the-Other) sell order on Binance to protect the position."""
         self._last_oco_filter_rejected = False
+        self._last_oco_immediate_trigger = False
         # Never ask for more than we hold free (commission may have been taken in the base asset)
         try:
             free = self.get_balance(symbol.removesuffix('USDT'))
-            if 0 < free < quantity:
+            if free <= 0:
+                log.warning(f"[OCO ABORTED] Zero free balance ({free}) for {symbol}; cannot place OCO for {quantity}")
+                return None
+            if free < quantity:
                 quantity = free
         except Exception as e:
             log.warning(f"[OCO] could not check free balance for {symbol}: {e}")
@@ -1558,62 +2063,103 @@ class BinanceConnector:
 
         log.info(f"[OCO ORDER] Submitting OCO Sell for {symbol} | Qty: {qty_str} | TP: {tp_str} | Trigger: {stop_trigger_str} | SL Limit: {sl_limit_str}")
         list_client_oid = self._new_client_order_id(symbol, 'OCO')
+        v3_data = {
+            'symbol': symbol,
+            'listClientOrderId': list_client_oid,
+            'side': 'SELL',
+            'quantity': qty_str,
+            'aboveType': 'LIMIT_MAKER',
+            'abovePrice': tp_str,
+            'belowType': 'STOP_LOSS_LIMIT',
+            'belowStopPrice': stop_trigger_str,
+            'belowPrice': sl_limit_str,
+            'belowTimeInForce': 'GTC',
+        }
+        v3_sell_kwargs = {k: v for k, v in v3_data.items() if k != 'side'}
+        is_binance_client = type(self.client).__module__.startswith('binance.')
         use_v3_orderlist = hasattr(self.client, '_post') and (
-            type(self.client).__module__.startswith('binance.')
+            is_binance_client
             or not hasattr(self.client, 'create_oco_order')
         )
-        try:
+
+        def _submit_oco_once():
             if use_v3_orderlist:
                 try:
-                    oco = self._retry(
-                        self.client._post,
-                        'orderList/oco',
-                        True,
-                        data={
-                            'symbol': symbol,
-                            'listClientOrderId': list_client_oid,
-                            'side': 'SELL',
-                            'quantity': qty_str,
-                            'aboveType': 'LIMIT_MAKER',
-                            'abovePrice': tp_str,
-                            'belowType': 'STOP_LOSS_LIMIT',
-                            'belowStopPrice': stop_trigger_str,
-                            'belowPrice': sl_limit_str,
-                            'belowTimeInForce': 'GTC',
-                        },
-                    )
+                    return self.client._post('orderList/oco', True, data=dict(v3_data))
                 except BinanceAPIException as v3_err:
-                    if getattr(v3_err, 'status_code', None) == 404 and hasattr(self.client, 'create_oco_order'):
-                        oco = self._retry(
-                            self.client.create_oco_order,
-                            symbol=symbol,
-                            side='SELL',
-                            quantity=qty_str,
-                            price=tp_str,
-                            stopPrice=stop_trigger_str,
-                            stopLimitPrice=sl_limit_str,
-                            stopLimitTimeInForce='GTC',
-                        )
+                    if getattr(v3_err, 'status_code', None) == 404:
+                        if hasattr(self.client, 'order_oco_sell'):
+                            return self.client.order_oco_sell(**v3_sell_kwargs)
+                        if hasattr(self.client, 'create_oco_order'):
+                            return self.client.create_oco_order(**v3_data)
+                    raise
+            if is_binance_client or hasattr(self.client, 'order_oco_sell'):
+                if hasattr(self.client, 'order_oco_sell'):
+                    return self.client.order_oco_sell(**v3_sell_kwargs)
+                return self.client.create_oco_order(**v3_data)
+            # Minimal offline test double without _post or order_oco_sell
+            return self.client.create_oco_order(
+                symbol=symbol,
+                side='SELL',
+                quantity=qty_str,
+                price=tp_str,
+                stopPrice=stop_trigger_str,
+                stopLimitPrice=sl_limit_str,
+                stopLimitTimeInForce='GTC',
+            )
+
+        for attempt in range(2):
+            try:
+                oco = _submit_oco_once()
+                log.info(f"[OCO SUCCESS] Placed OCO order for {symbol} (OrderListId: {oco.get('orderListId')})")
+                return oco
+            except (BinanceAPIException, BinanceOrderException) as e:
+                code = getattr(e, 'code', None)
+                msg = str(getattr(e, 'message', '') or str(e)).lower()
+                if code == -1021 and attempt == 0:
+                    log.warning(f"[OCO TIME SYNC] {symbol} -1021 timestamp error; re-syncing clock")
+                    self._sync_time()
+                    existing_oco = self._reconcile_oco_by_client_id(symbol, list_client_oid)
+                    if existing_oco is not None:
+                        return existing_oco
+                    continue
+                if code == -1013:
+                    self._last_oco_filter_rejected = True
+                    lock = getattr(self, '_cache_lock', None)
+                    if lock:
+                        with lock:
+                            self._info_cache.pop(symbol, None)
+                            self._info_cache_ts.pop(symbol, None)
                     else:
-                        raise
-            else:
-                oco = self._retry(
-                    self.client.create_oco_order,
-                    symbol=symbol,
-                    side='SELL',
-                    quantity=qty_str,
-                    price=tp_str,
-                    stopPrice=stop_trigger_str,
-                    stopLimitPrice=sl_limit_str,
-                    stopLimitTimeInForce='GTC',
-                )
-            log.info(f"[OCO SUCCESS] Placed OCO order for {symbol} (OrderListId: {oco.get('orderListId')})")
-            return oco
-        except (BinanceAPIException, BinanceOrderException) as e:
-            if getattr(e, 'code', None) == -1013:
-                self._last_oco_filter_rejected = True
-            log.warning(f"[OCO FAILED] Could not place OCO for {symbol}: {e}. (Will rely on bot monitor loop)")
-            return None
+                        self._info_cache.pop(symbol, None)
+                        self._info_cache_ts.pop(symbol, None)
+                    log.warning(f"[OCO FILTER REJECTED] Could not place OCO for {symbol}: {e}")
+                    return None
+                if code == -2010 and any(
+                    tok in msg for tok in (
+                        'relationship of the prices',
+                        'trigger immediately',
+                        'immediately trigger',
+                        'immediately match',
+                    )
+                ):
+                    self._last_oco_immediate_trigger = True
+                    log.warning(f"[OCO IMMEDIATE TRIGGER] {symbol} SL={stop_trigger_str} TP={tp_str}: {e}")
+                    return None
+                # Reconcile on ambiguous/duplicate -2010 or transient API error (-1001/503) before giving up
+                if code is None or code not in NON_RETRYABLE_CODES or (code == -2010 and 'duplicate' in msg):
+                    existing_oco = self._reconcile_oco_by_client_id(symbol, list_client_oid)
+                    if existing_oco is not None:
+                        return existing_oco
+                log.warning(f"[OCO FAILED] Could not place OCO for {symbol}: {e}. (Will rely on bot monitor loop)")
+                return None
+            except Exception as e:
+                log.warning(f"[OCO TIMEOUT/ERROR] {symbol} submission error ({e}); reconciling {list_client_oid}")
+                existing_oco = self._reconcile_oco_by_client_id(symbol, list_client_oid)
+                if existing_oco is not None:
+                    return existing_oco
+                return None
+        return None
 
 
 class BinanceFuturesConnector(BinanceConnector):
@@ -1662,6 +2208,7 @@ class BinanceFuturesConnector(BinanceConnector):
 
         self._info_cache = {}
         self._info_cache_ts = {}
+        self._order_trades_cache: Dict[tuple, float] = {}
         self._cache_lock = threading.RLock()
         self._all_info_loaded_at = 0.0
         self._balance_cache = {}
@@ -2146,6 +2693,9 @@ class BinanceFuturesConnector(BinanceConnector):
             if f.get('filterType') in ('LOT_SIZE', 'MARKET_LOT_SIZE'):
                 min_q = max(min_q, float(f.get('minQty', 0) or 0))
         return min_q
+
+    def get_min_notional(self, symbol: str) -> float:
+        return self._get_min_notional(symbol)
 
     def _get_min_notional(self, symbol):
         info = self._get_symbol_info(symbol)
@@ -2800,6 +3350,10 @@ class BinanceFuturesConnector(BinanceConnector):
         except Exception:
             pass
         return bulk_ok
+
+    def cancel_oco_order(self, symbol: str, order_list_id) -> bool:
+        """Cancel a USD-M Futures protective bracket (delegates cleanly to cancel_open_orders)."""
+        return self.cancel_open_orders(symbol)
 
     def cancel_open_orders(self, symbol):
         ok_std = True

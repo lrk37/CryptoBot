@@ -29,6 +29,7 @@ echo "=== [4/5] Environment File Check ==="
 if [ ! -f "$APP_DIR/.env" ]; then
     echo "[!] Creating .env from template..."
     cp .env.example .env
+    chmod 600 "$APP_DIR/.env"
     echo ">>> IMPORTANT: Please edit .env now with your Binance API keys:"
     echo "    nano $APP_DIR/.env"
 fi
@@ -40,6 +41,8 @@ sudo cp deploy/cryptobot-dashboard.service /etc/systemd/system/cryptobot-dashboa
 CURRENT_USER=$(whoami)
 sudo sed -i "s|User=ubuntu|User=$CURRENT_USER|g" /etc/systemd/system/cryptobot.service /etc/systemd/system/cryptobot-dashboard.service
 sudo sed -i "s|/home/ubuntu|$HOME|g" /etc/systemd/system/cryptobot.service /etc/systemd/system/cryptobot-dashboard.service
+# Ensure systemd units do not set EnvironmentFile= (config.py loads .env via python-dotenv)
+sudo sed -i '/^[[:space:]]*EnvironmentFile=/d' /etc/systemd/system/cryptobot.service /etc/systemd/system/cryptobot-dashboard.service
 
 sudo systemctl daemon-reload
 sudo systemctl enable cryptobot.service
@@ -51,7 +54,8 @@ echo "==========================================================================
 echo " Next Steps:"
 echo " 1. Add your Binance API keys:     nano ~/CryptoBot/.env"
 echo " 2. Test your API permissions:     cd ~/CryptoBot && ./venv/bin/python check_perms.py"
-echo " 3. Start the bot service:         sudo systemctl start cryptobot"
-echo " 4. Check service status:          sudo systemctl status cryptobot"
-echo " 5. View live logs:                tail -f ~/CryptoBot/bot.log"
+echo " 3. Run live pre-flight audit:     cd ~/CryptoBot && ./venv/bin/python audit.py --live"
+echo " 4. Start the bot service:         sudo systemctl start cryptobot"
+echo " 5. Check service status:          sudo systemctl status cryptobot"
+echo " 6. View live logs:                tail -f ~/CryptoBot/bot.log"
 echo "=========================================================================="
