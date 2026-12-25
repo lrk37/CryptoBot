@@ -12,6 +12,7 @@ import os
 import sys
 import time
 import json
+import signal
 import logging
 from logging.handlers import RotatingFileHandler
 import threading
@@ -78,6 +79,231 @@ class ScannerEngine:
         """Synchronize _active_symbols with RiskManager's currently open positions."""
         with self._state_lock:
             self._active_symbols = set(self.risk_mgr.all_position_symbols())
+
+    def _update_pos_details(
+        self, symbol: str, pos, updates: dict = None, pops: list = None, persist: bool = False
+    ) -> bool:
+        """Atomically mutate pos.details under risk_mgr._lock to prevent concurrent asdict() races."""
+        if hasattr(self.risk_mgr, 'update_position_details') and self.risk_mgr.has_position(symbol):
+            ok = self.risk_mgr.update_position_details(symbol, updates=updates, pops=pops, persist=persist)
+            # If caller holds a distinct reference (e.g. unit test), keep it aligned
+            live_pos = self.risk_mgr.get_position(symbol)
+            if live_pos is not None and live_pos is not pos:
+                if pos.details is None:
+                    pos.details = {}
+                for k in (pops or ()):
+                    pos.details.pop(k, None)
+                if updates:
+                    pos.details.update(updates)
+            return ok
+        lock = getattr(self.risk_mgr, '_lock', None)
+        def _apply():
+            if pos.details is None:
+                pos.details = {}
+            for k in (pops or ()):
+                pos.details.pop(k, None)
+            if updates:
+                pos.details.update(updates)
+            return self.risk_mgr.persist_positions() if persist else True
+        if lock is not None:
+            with lock:
+                return _apply()
+        return _apply()
+
+    def _is_qty_sellable(self, symbol: str, qty: float, ref_price: float = 0.0) -> bool:
+        """Return True if qty > 0 and passes exchange LOT_SIZE/NOTIONAL sellability checks (if available).
+
+        Fails safe (returns True for qty > 0) if the exchange connector failed to load symbol filters
+        so a transient exchangeInfo outage never falsely declares a real holding to be unsellable dust.
+        """
+        if qty is None or float(qty) <= 0:
+            return False
+        if hasattr(self.exchange, 'is_sellable_qty'):
+            if hasattr(self.exchange, '_get_symbol_info'):
+                try:
+                    if self.exchange._get_symbol_info(symbol) is None:
+                        return True
+                except Exception:
+                    return True
+            try:
+                return bool(self.exchange.is_sellable_qty(symbol, float(qty), ref_price))
+            except TypeError:
+                return bool(self.exchange.is_sellable_qty(symbol, float(qty)))
+        return True
+
+    def _cancel_tracked_oco(self, symbol: str, oco_id) -> bool:
+        """Cancel a specific tracked Spot OCO orderListId when supported, falling back to cancel_open_orders."""
+        if (
+            (not self._is_futures())
+            and oco_id is not None
+            and hasattr(self.exchange, 'cancel_oco_order')
+        ):
+            try:
+                int_id = int(oco_id)
+            except (TypeError, ValueError):
+                int_id = None
+            if int_id is not None:
+                return self.exchange.cancel_oco_order(symbol, int_id)
+        return self.exchange.cancel_open_orders(symbol)
+
+    def _finalize_external_sell_fill(self, symbol: str, pos, ext_fill: dict) -> bool:
+        """Reconcile and log an external/untracked sell fill discovered when exchange balance is flat or dust."""
+        if not ext_fill:
+            return False
+        exit_px = float(ext_fill.get('price') or 0.0)
+        if exit_px <= 0:
+            return False
+        raw_qty = ext_fill.get('qty')
+        eff_qty = min(float(raw_qty), pos.quantity) if (raw_qty is not None and float(raw_qty) > 0) else pos.quantity
+        if eff_qty <= 0:
+            return False
+        ord_id = ext_fill.get('order_id')
+        applied_ids = set((pos.details or {}).get('applied_sell_ids') or [])
+        if ord_id is not None and (f"ORD:{ord_id}" in applied_ids or f"EXT:{ord_id}" in applied_ids):
+            return False
+        ext_fill_id = f"EXT:{ord_id if ord_id is not None else (ext_fill.get('time') or int(time.time()))}"
+        if ext_fill_id in applied_ids:
+            return False
+
+        fill_ts = float(ext_fill.get('time') or time.time())
+        is_short_pos = bool(getattr(pos, 'is_short', False))
+        dt_prev = pos.details or {}
+        prev_part_net = dt_prev.get('partial_realized_net_pnl_usdt')
+        prev_part_pnl = float(
+            prev_part_net if prev_part_net is not None
+            else (dt_prev.get('partial_realized_pnl_usdt', 0.0) or 0.0)
+        )
+        prev_part_qty = float(dt_prev.get('partial_sold_qty', 0.0) or 0.0)
+        fees_pct = float(getattr(cfg, 'ROUND_TRIP_FEE_PCT', 0.2) or 0.0)
+        if prev_part_net is None and prev_part_qty > 0:
+            prev_part_pnl -= (2.0 * pos.entry_price * prev_part_qty) * (fees_pct / 200.0)
+        gross_pnl_usdt = ((pos.entry_price - exit_px) if is_short_pos else (exit_px - pos.entry_price)) * eff_qty
+        est_fee_usdt = (pos.entry_price * eff_qty + exit_px * eff_qty) * (fees_pct / 200.0)
+        pnl_usdt = prev_part_pnl + (gross_pnl_usdt - est_fee_usdt)
+        tot_qty = prev_part_qty + eff_qty
+        if pos.entry_price > 0 and tot_qty > 0:
+            pnl_pct = (pnl_usdt / (pos.entry_price * tot_qty)) * 100.0
+        else:
+            pnl_pct = pos.pnl_pct(exit_px) - fees_pct
+        dur_sec = max(0.0, fill_ts - pos.open_time)
+
+        if not self.risk_mgr.close_position(
+            symbol, exit_px, "EXTERNAL_SELL", fill_id=ext_fill_id, executed_qty=eff_qty
+        ):
+            return False
+        log.info(
+            f"[EXTERNAL SELL RECONCILED] {symbol} closed externally @ {exit_px:.6f} "
+            f"(qty={eff_qty}, net={pnl_pct:+.2f}% / {pnl_usdt:+.2f} USDT)"
+        )
+        with self._state_lock:
+            self._active_symbols.discard(symbol)
+        self._record_cooldown(symbol, "EXTERNAL_SELL", net_pnl_pct=pnl_pct)
+        self.notifier.trade_closed(
+            symbol, "EXTERNAL_SELL", pos.entry_price, exit_px, pnl_pct,
+            duration_sec=dur_sec, pnl_usdt=pnl_usdt, open_time=pos.open_time, close_time=fill_ts
+        )
+        return True
+
+    def _handle_unsellable_or_flat_balance(
+        self, symbol: str, pos, actual_qty: float, curr_price: float, context: str = "CLOSE", had_oco: bool = False
+    ) -> str:
+        """Handle zero or unsellable-dust balances in both _close_position and _sync_oco_stop.
+
+        Returns:
+          - 'CLOSED': reconciled an external sell fill via get_last_sell_fill and closed position cleanly
+          - 'CLEARED': confirmed unsellable/zero balance twice and force-cleared ghost slot + Telegram alert
+          - 'DEFERRED': coins are locked/sellable, lookup failed, or first check (1/2) — keep position for retry
+        """
+        pos_side = getattr(pos, 'side', 'LONG')
+        if hasattr(self.exchange, 'get_asset_total'):
+            try:
+                total_qty = float(self._get_position_total_balance(symbol, side=pos_side) or 0.0)
+            except Exception as exc:
+                log.warning(f"[{context} DEFERRED] {symbol} total-balance lookup failed ({exc}); keeping position")
+                return 'DEFERRED'
+        else:
+            total_qty = float(actual_qty or 0.0)
+
+        # If total balance is still sellable (e.g. locked in an open order / OCO unlock lag), NEVER clear!
+        if self._is_qty_sellable(symbol, total_qty, curr_price):
+            upd = {}
+            if (had_oco or context == "OCO SYNC") and getattr(cfg, 'USE_EXCHANGE_OCO', True):
+                upd['oco_needs_sync'] = True
+            self._update_pos_details(symbol, pos, updates=upd or None, pops=['_zero_bal_checks'], persist=True)
+            log.warning(
+                f"[{context} DEFERRED] {symbol} free balance unsellable ({actual_qty}) while total={total_qty} "
+                f"is still held/locked; waiting for unlock."
+            )
+            if context == "CLOSE":
+                self._alert_throttled(
+                    f"close_zero_bal:{symbol}",
+                    f"⚠️ {symbol} exit deferred: free balance={actual_qty}, total={total_qty} (locked).",
+                )
+            return 'DEFERRED'
+
+        # Total balance is 0 or unsellable dust (e.g. 0-BNB residual dust):
+        # First check whether Binance already recorded an external/untracked sell fill so we log exact PnL!
+        no_open_locks = (
+            (pos.details or {}).get('oco_order_list_id') is None
+            and not (pos.details or {}).get('pending_sell_client_oid')
+        )
+        if no_open_locks and hasattr(self.exchange, 'get_last_sell_fill'):
+            try:
+                since_ms = int(pos.open_time * 1000) - 60_000
+                try:
+                    ext_fill = self.exchange.get_last_sell_fill(symbol, since_ms, side=pos_side)
+                except TypeError:
+                    ext_fill = self.exchange.get_last_sell_fill(symbol, since_ms)
+                if ext_fill and self._finalize_external_sell_fill(symbol, pos, ext_fill):
+                    return 'CLOSED'
+            except Exception as exc:
+                log.debug(f"[{context}] External fill lookup skipped for {symbol}: {exc}")
+
+        if no_open_locks:
+            z_cnt = int((pos.details or {}).get('_zero_bal_checks', 0) or 0) + 1
+            upd = {'_zero_bal_checks': z_cnt}
+            if (had_oco or context == "OCO SYNC") and getattr(cfg, 'USE_EXCHANGE_OCO', True):
+                upd['oco_needs_sync'] = True
+            self._update_pos_details(symbol, pos, updates=upd, persist=True)
+            if z_cnt >= 2:
+                reason_txt = (
+                    f"unsellable dust (free={actual_qty}, total={total_qty})"
+                    if total_qty > 0
+                    else "zero balance on Binance (closed externally or liquidated)"
+                )
+                cleared = False
+                if hasattr(self.risk_mgr, 'remove_ghost_position'):
+                    cleared = self.risk_mgr.remove_ghost_position(symbol, reason=reason_txt)
+                else:
+                    self.risk_mgr.validate_positions(self.exchange)
+                    cleared = not self.risk_mgr.has_position(symbol)
+                if cleared:
+                    self.sync_active_symbols()
+                    self._alert_throttled(
+                        f"ghost_pos_cleared:{symbol}",
+                        f"⚠️ {symbol} ({pos_side}) {reason_txt}; force-cleared ghost position and freed trade slot.",
+                    )
+                    return 'CLEARED'
+                return 'DEFERRED'
+
+            log.warning(
+                f"[{context} DEFERRED] {symbol} has unsellable/zero balance "
+                f"(free={actual_qty}, total={total_qty}, check {z_cnt}/2); will force-clear on next confirmation."
+            )
+            if context == "CLOSE":
+                self._alert_throttled(
+                    f"close_zero_bal:{symbol}",
+                    f"⚠️ {symbol} exit deferred (check {z_cnt}/2): free balance={actual_qty}, total={total_qty}.",
+                )
+            return 'DEFERRED'
+
+        if (had_oco or context == "OCO SYNC") and getattr(cfg, 'USE_EXCHANGE_OCO', True):
+            self._update_pos_details(symbol, pos, updates={'oco_needs_sync': True}, persist=True)
+        log.warning(
+            f"[{context} DEFERRED] {symbol} unsellable/zero free balance ({actual_qty}, total={total_qty}) "
+            f"while OCO/pending sell lock is active."
+        )
+        return 'DEFERRED'
 
     def _check_bnb_reserve(self):
         """Warn in logs and Telegram (throttled to once/12h) if Live Spot BNB fee reserve is depleted or low."""
@@ -191,62 +417,78 @@ class ScannerEngine:
                 time.sleep(1)
 
     def _scan_tick(self):
-        # F-07: Always evaluate portfolio value, daily heartbeat, and circuit breaker BEFORE loss-halt return
-        # so daily heartbeats & drawdown checks never get skipped during a consecutive-loss cooldown.
-        pos_symbols = self.risk_mgr.all_position_symbols()
-        pos_qty = {}
-        pos_fallback_prices = {}
-        for s in pos_symbols:
-            p_ = self.risk_mgr.get_position(s)
-            if p_:
-                pos_qty[s] = p_.quantity
-                if p_.entry_price > 0:
-                    pos_fallback_prices[s] = p_.entry_price
-        try:
-            portfolio_val = self.exchange.get_portfolio_value(
-                symbols=pos_symbols, quantities=pos_qty, fallback_prices=pos_fallback_prices
-            )
-        except TypeError:
-            portfolio_val = self.exchange.get_portfolio_value(symbols=pos_symbols, quantities=pos_qty)
-        if portfolio_val > 0:
-            self._maybe_send_daily_heartbeat(portfolio_val)
-        self._check_bnb_reserve()
-
-        if self.risk_mgr.check_circuit_breaker(portfolio_val):
-            today_str = str(datetime.now(timezone.utc).date())
-            if self._breaker_alerted_date != today_str:
-                self._breaker_alerted_date = today_str
-                if hasattr(self.notifier, 'alert'):
-                    halt_rsn = getattr(self.risk_mgr, 'last_halt_reason', '') or 'Daily loss limit reached'
-                    hint = (
-                        " (Review logs & run: python bot.py --reset-breaker to resume)"
-                        if "peak equity drawdown" in halt_rsn.lower() else ""
-                    )
-                    self.notifier.alert(f"🛑 Circuit breaker tripped! {halt_rsn}. Trading halted.{hint}")
-            return
-
-        if self.risk_mgr.is_loss_halted():
-            halt_until = getattr(self.risk_mgr, '_loss_halt_until', 0)
-            res_str = ""
-            if halt_until and halt_until > time.time():
-                if hasattr(self.notifier, '_format_ts'):
-                    res_str = f" Resumes at {self.notifier._format_ts(halt_until)}."
-                else:
-                    rem_m = max(1, int((halt_until - time.time() + 59) // 60))
-                    res_str = f" Resumes in ~{rem_m}m."
-            # Alert once per halt window (instead of repeating every hour) with exact resume timestamp.
-            self._alert_throttled(
-                f"loss_halt:{int(halt_until)}",
-                f"⏸️ Consecutive loss halt active ({getattr(self.risk_mgr, 'consecutive_losses', 0)} consecutive losses); scanning paused.{res_str}",
-                min_interval=86400.0,
-            )
-            return
-
+        # C-4: Always reconcile persisted pending_buys BEFORE Spot equity valuation & circuit breaker
+        # so a filled buy after restart is tracked in pos_symbols and never looks like a 99% balance wipe!
         self._reconcile_pending_buys()
 
-        if self.risk_mgr.open_count() + self._pending_buy_count() >= getattr(cfg, 'MAX_OPEN_TRADES', 1):
-            log.info("[SCANNER ENGINE] Max open trades (or unresolved entry) reached - skipping scan")
-            return
+        if (not self._is_futures()) and self._pending_buy_count() > 0:
+            if getattr(self.risk_mgr, '_halted', False) or getattr(self.risk_mgr, 'peak_halted', False):
+                return
+            log.info(
+                f"[CIRCUIT BREAKER DEFERRED] {self._pending_buy_count()} unresolved Spot pending buy(s); "
+                f"deferring Spot equity/breaker check until reconciled."
+            )
+            if self.risk_mgr.is_loss_halted():
+                return
+            if self.risk_mgr.open_count() + self._pending_buy_count() >= getattr(cfg, 'MAX_OPEN_TRADES', 1):
+                log.info("[SCANNER ENGINE] Max open trades (or unresolved entry) reached - skipping scan")
+                return
+        else:
+            # F-07: Always evaluate portfolio value, daily heartbeat, and circuit breaker BEFORE loss-halt return
+            # so daily heartbeats & drawdown checks never get skipped during a consecutive-loss cooldown.
+            pos_symbols = self.risk_mgr.all_position_symbols()
+            pos_qty = {}
+            pos_fallback_prices = {}
+            for s in pos_symbols:
+                p_ = self.risk_mgr.get_position(s)
+                if p_:
+                    pos_qty[s] = p_.quantity
+                    if p_.entry_price > 0:
+                        pos_fallback_prices[s] = p_.entry_price
+            try:
+                portfolio_val = self.exchange.get_portfolio_value(
+                    symbols=pos_symbols, quantities=pos_qty, fallback_prices=pos_fallback_prices
+                )
+            except TypeError:
+                portfolio_val = self.exchange.get_portfolio_value(symbols=pos_symbols, quantities=pos_qty)
+            if portfolio_val > 0:
+                self._maybe_send_daily_heartbeat(portfolio_val)
+            self._check_bnb_reserve()
+
+            if self.risk_mgr.check_circuit_breaker(portfolio_val):
+                today_str = str(datetime.now(timezone.utc).date())
+                if self._breaker_alerted_date != today_str:
+                    self._breaker_alerted_date = today_str
+                    if hasattr(self.notifier, 'alert'):
+                        halt_rsn = getattr(self.risk_mgr, 'last_halt_reason', '') or 'Daily loss limit reached'
+                        hint = (
+                            " (Review logs & run: python bot.py --reset-breaker to resume)"
+                            if ("peak equity drawdown" in halt_rsn.lower() or getattr(self.risk_mgr, 'peak_halted', False))
+                            else ""
+                        )
+                        self.notifier.alert(f"🛑 Circuit breaker tripped! {halt_rsn}. Trading halted.{hint}")
+                return
+
+            if self.risk_mgr.is_loss_halted():
+                halt_until = getattr(self.risk_mgr, '_loss_halt_until', 0)
+                res_str = ""
+                if halt_until and halt_until > time.time():
+                    if hasattr(self.notifier, '_format_ts'):
+                        res_str = f" Resumes at {self.notifier._format_ts(halt_until)}."
+                    else:
+                        rem_m = max(1, int((halt_until - time.time() + 59) // 60))
+                        res_str = f" Resumes in ~{rem_m}m."
+                # Alert once per halt window (instead of repeating every hour) with exact resume timestamp.
+                self._alert_throttled(
+                    f"loss_halt:{int(halt_until)}",
+                    f"⏸️ Consecutive loss halt active ({getattr(self.risk_mgr, 'consecutive_losses', 0)} consecutive losses); scanning paused.{res_str}",
+                    min_interval=86400.0,
+                )
+                return
+
+            if self.risk_mgr.open_count() + self._pending_buy_count() >= getattr(cfg, 'MAX_OPEN_TRADES', 1):
+                log.info("[SCANNER ENGINE] Max open trades (or unresolved entry) reached - skipping scan")
+                return
 
         btc_status = self.scanner.check_btc_regime()
 
@@ -453,17 +695,21 @@ class ScannerEngine:
         client_oid: str = None, urgent: bool = True, on_oid_update=None,
     ):
         side_norm = str(side or 'LONG').upper()
-        if self._is_futures():
-            if (
-                (not urgent)
-                and getattr(cfg, 'USE_MAKER_NONURGENT_EXITS', False)
-                and hasattr(self.exchange, 'close_position_maker_with_fallback')
-            ):
+        if (
+            (not urgent)
+            and getattr(cfg, 'USE_MAKER_NONURGENT_EXITS', False)
+            and hasattr(self.exchange, 'close_position_maker_with_fallback')
+        ):
+            try:
                 return self.exchange.close_position_maker_with_fallback(
                     symbol, sell_qty, side=side_norm, client_oid=client_oid, on_oid_update=on_oid_update
                 )
-            if hasattr(self.exchange, 'close_position_market'):
-                return self.exchange.close_position_market(symbol, sell_qty, side=side_norm, client_oid=client_oid)
+            except TypeError:
+                return self.exchange.close_position_maker_with_fallback(
+                    symbol, sell_qty, client_oid=client_oid, on_oid_update=on_oid_update
+                )
+        if self._is_futures() and hasattr(self.exchange, 'close_position_market'):
+            return self.exchange.close_position_market(symbol, sell_qty, side=side_norm, client_oid=client_oid)
         return self._call_market_sell(symbol, sell_qty, client_oid=client_oid)
 
     def _create_protective_order(self, symbol: str, qty: float, tp: float, sl: float, side: str = 'LONG'):
@@ -517,8 +763,7 @@ class ScannerEngine:
                 if self.risk_mgr.has_position(symbol):
                     existing_pos = self.risk_mgr.get_position(symbol)
                     if existing_pos and existing_pos.details.get('oco_order_list_id') is None and getattr(cfg, 'USE_EXCHANGE_OCO', True):
-                        existing_pos.details['oco_needs_sync'] = True
-                        self.risk_mgr.persist_positions()
+                        self._update_pos_details(symbol, existing_pos, updates={'oco_needs_sync': True}, persist=True)
                     with self._state_lock:
                         self._active_symbols.add(symbol)
                     self._clear_pending_buy(symbol)
@@ -681,21 +926,24 @@ class ScannerEngine:
                 try:
                     oco = self._create_protective_order(symbol, exec_qty, target_pos.take_profit, target_pos.stop_loss, side=side)
                     if oco is None and getattr(self.exchange, 'last_oco_filter_rejected', False):
-                        target_pos.details.pop('oco_order_list_id', None)
-                        target_pos.details.pop('oco_stop_loss', None)
-                        target_pos.details['oco_needs_sync'] = False
-                        target_pos.details['oco_filter_blocked_qty'] = round(exec_qty, 8)
-                        self.risk_mgr.persist_positions()
+                        self._update_pos_details(
+                            symbol, target_pos,
+                            updates={'oco_needs_sync': False, 'oco_filter_blocked_qty': round(exec_qty, 8)},
+                            pops=['oco_order_list_id', 'oco_stop_loss'],
+                            persist=True,
+                        )
                         log.warning(
                             f"[OCO ENTRY SKIPPED] {symbol} qty={exec_qty} rejected by exchange filters (-1013/minQty); "
                             f"relying on client-side monitor exits."
                         )
                     else:
                         self._record_or_rollback_oco(symbol, target_pos, oco, target_pos.stop_loss, tag="OCO ENTRY")
-                        if oco is None and self._is_futures():
+                        if oco is None:
+                            mkt_lbl = "Futures" if self._is_futures() else "Spot"
+                            stop_lbl = "STOP_MARKET" if self._is_futures() else "OCO stop-loss"
                             self._alert_throttled(
-                                f"fut_no_stop:{symbol}",
-                                f"🚨 CRITICAL: {symbol} open Futures position has NO confirmed exchange-side STOP_MARKET! "
+                                f"no_stop:{symbol}",
+                                f"🚨 CRITICAL: {symbol} open {mkt_lbl} position has NO confirmed exchange-side {stop_lbl}! "
                                 f"Client-side 30s monitor + automatic stop re-sync active.",
                             )
                         elif isinstance(oco, dict) and oco.get('partial_protection'):
@@ -705,15 +953,15 @@ class ScannerEngine:
                                 f"local monitor managing Take-Profit.",
                             )
                 except Exception as e:
-                    target_pos.details['oco_needs_sync'] = True
-                    self.risk_mgr.persist_positions()
+                    self._update_pos_details(symbol, target_pos, updates={'oco_needs_sync': True}, persist=True)
                     log.warning(f"[OCO EXCEPTION] Could not place OCO: {e}")
-                    if self._is_futures():
-                        self._alert_throttled(
-                            f"fut_no_stop_exc:{symbol}",
-                            f"🚨 CRITICAL: {symbol} open Futures position failed placing exchange STOP_MARKET ({e}); "
-                            f"client-side monitor + re-sync active.",
-                        )
+                    mkt_lbl = "Futures" if self._is_futures() else "Spot"
+                    stop_lbl = "STOP_MARKET" if self._is_futures() else "OCO stop-loss"
+                    self._alert_throttled(
+                        f"no_stop_exc:{symbol}",
+                        f"🚨 CRITICAL: {symbol} open {mkt_lbl} position failed placing exchange {stop_lbl} ({e}); "
+                        f"client-side monitor + re-sync active.",
+                    )
 
             # Save chart snapshot on entry (fetch 100 bars so 50-bar chart has warmed-up indicators)
             try:
@@ -853,39 +1101,59 @@ class ScannerEngine:
         else:
             usable_bal = bal * avail_cap_pct
             usdt_amount = min(usable_bal, max_usdt)
+        setup_kind = str(getattr(res, 'candidate_type', 'scanner') or 'scanner')
+        rk_kind = 'cta_trend' if setup_kind == 'cta_trend' else 'scanner'
+        min_not_fn = getattr(self.exchange, 'get_min_notional', None) or getattr(self.exchange, '_get_min_notional', None)
         if is_fut:
             ex_min_not = 5.0
-            if hasattr(self.exchange, '_get_min_notional'):
+            if callable(min_not_fn):
                 try:
-                    ex_min_not = float(self.exchange._get_min_notional(symbol) or 5.0)
+                    ex_min_not = float(min_not_fn(symbol) or 5.0)
                 except Exception:
                     ex_min_not = 5.0
             min_notional = max(5.25, ex_min_not * 1.05)
         else:
-            min_notional = float(getattr(cfg, 'MIN_NOTIONAL_USDT', 11.0) or 11.0)
+            # C-3(d): Spot has NO Futures reduceOnly NOTIONAL exemption — enforce dynamic post-SL safe floor
+            # so a stopped-out loser (including OCO stop-limit offset + 1% cushion) NEVER drops below Binance NOTIONAL!
+            cfg_min_not = float(getattr(cfg, 'MIN_NOTIONAL_USDT', 11.0) or 11.0)
+            if callable(min_not_fn):
+                try:
+                    ex_min_not = float(min_not_fn(symbol) or 5.0)
+                except Exception:
+                    ex_min_not = 5.0
+                max_sl_pct = (
+                    float(getattr(cfg, 'CTA_MAX_STOP_LOSS_PCT', 12.0) or 12.0)
+                    if rk_kind == 'cta_trend'
+                    else float(getattr(cfg, 'SCANNER_MAX_STOP_LOSS_PCT', 4.8) or 4.8)
+                )
+                oco_offset_pct = float(getattr(cfg, 'OCO_STOP_LIMIT_OFFSET_PCT', 0.8) or 0.8)
+                safe_denom = max(0.50, 1.0 - (max_sl_pct / 100.0) - (oco_offset_pct / 100.0) - 0.01)
+                safe_min_notional = max(5.50, ex_min_not / safe_denom)
+                min_notional = max(safe_min_notional, cfg_min_not if cfg_min_not > 11.0 else 0.0)
+            else:
+                min_notional = cfg_min_not
         min_margin = (min_notional / lev) if is_fut else min_notional
 
+        max_tot_risk_pct = float(getattr(cfg, 'MAX_TOTAL_OPEN_RISK_PCT', 5.0) or 0.0)
         if getattr(cfg, 'USE_RISK_BASED_SIZING', False) and price > 0 and usdt_amount >= min_margin:
             from risk_manager import compute_stops
-            setup_kind = str(getattr(res, 'candidate_type', 'scanner') or 'scanner')
-            rk_kind = 'cta_trend' if setup_kind == 'cta_trend' else 'scanner'
             sl_px, _, _, _ = compute_stops(cfg, rk_kind, price, float(getattr(res, 'atr', 0.0) or 0.0), side=side)
             cost_buf_pct = float(getattr(cfg, 'RISK_SIZING_COST_BUFFER_PCT', 0.40 if is_fut else 0.30) or 0.0)
             sl_dist_pct = (((abs(price - sl_px) / price) * 100.0) + cost_buf_pct) * lev if price > 0 else 0.0
             if rk_kind == 'cta_trend':
-                if is_fut and is_aplus:
+                if is_aplus:
                     risk_pct = float(getattr(cfg, 'CTA_APLUS_RISK_PCT', 3.5) or 3.5)
                 else:
                     risk_pct = float(getattr(cfg, 'CTA_RISK_PER_TRADE_PCT', 2.5) or 2.5)
             else:
-                if is_fut and is_aplus:
+                if is_aplus:
                     risk_pct = float(getattr(cfg, 'SCANNER_APLUS_RISK_PCT', 2.5) or 2.5)
                 else:
                     risk_pct = float(getattr(cfg, 'MAX_RISK_PER_TRADE_PCT', 2.0) or 2.0)
             if sl_dist_pct > 0 and risk_pct > 0:
-                equity_ref = total_equity if max_usdt <= 0 else usdt_amount
+                # C-6: Always size risk off total_equity; MAX_TRADE_USDT acts solely as an upper notional cap!
+                equity_ref = total_equity
                 risk_budget_usdt = equity_ref * (risk_pct / 100.0)
-                max_tot_risk_pct = float(getattr(cfg, 'MAX_TOTAL_OPEN_RISK_PCT', 5.0) or 0.0)
                 open_risk_usdt = self._compute_open_stop_risk_usdt()
                 active_slot_cnt = self.risk_mgr.open_count() + self._pending_buy_count()
                 if max_tot_risk_pct > 0 and total_equity > 0:
@@ -914,6 +1182,37 @@ class ScannerEngine:
                         )
                         return False
                 usdt_amount = max(min_margin, min(usdt_amount, risk_sized_usdt))
+        elif max_tot_risk_pct > 0 and price > 0 and total_equity > 0 and usdt_amount >= min_margin:
+            # C-7: Enforce MAX_TOTAL_OPEN_RISK_PCT even when USE_RISK_BASED_SIZING=False!
+            from risk_manager import compute_stops
+            sl_px, _, _, _ = compute_stops(cfg, rk_kind, price, float(getattr(res, 'atr', 0.0) or 0.0), side=side)
+            cost_buf_pct = float(getattr(cfg, 'RISK_SIZING_COST_BUFFER_PCT', 0.40 if is_fut else 0.30) or 0.0)
+            sl_dist_pct = (((abs(price - sl_px) / price) * 100.0) + cost_buf_pct) * lev
+            if sl_dist_pct > 0:
+                open_risk_usdt = self._compute_open_stop_risk_usdt()
+                max_tot_risk_usdt = total_equity * (max_tot_risk_pct / 100.0)
+                rem_risk_usdt = max_tot_risk_usdt - open_risk_usdt
+                if rem_risk_usdt <= 0.05:
+                    log.info(
+                        f"[RISK CAP] Skipping {symbol}: open stop-risk ${open_risk_usdt:.2f} "
+                        f"already reached {max_tot_risk_pct:.1f}% portfolio cap (${max_tot_risk_usdt:.2f})"
+                    )
+                    return False
+                proposed_risk_usdt = usdt_amount * (sl_dist_pct / 100.0)
+                if proposed_risk_usdt > rem_risk_usdt:
+                    capped_usdt = rem_risk_usdt / (sl_dist_pct / 100.0)
+                    if capped_usdt < min_margin:
+                        log.info(
+                            f"[RISK CAP] Skipping {symbol}: fixed size ${usdt_amount:.2f} carries "
+                            f"${proposed_risk_usdt:.2f} stop-risk and capped size ${capped_usdt:.2f} "
+                            f"< min margin ${min_margin:.2f} (remaining risk cap ${rem_risk_usdt:.2f})"
+                        )
+                        return False
+                    log.info(
+                        f"[RISK CAP] Capping {symbol} size ${usdt_amount:.2f} -> ${capped_usdt:.2f} "
+                        f"to stay within {max_tot_risk_pct:.1f}% total open risk cap (${rem_risk_usdt:.2f} remaining)"
+                    )
+                    usdt_amount = capped_usdt
 
         if hasattr(self.exchange, 'is_affordable_entry_notional'):
             if not self.exchange.is_affordable_entry_notional(symbol, usdt_amount * lev, ref_price=price):
@@ -1105,7 +1404,7 @@ class ScannerEngine:
                     break
                 time.sleep(1)
 
-    def _process_oco_fill(self, symbol: str, pos, oco_id, fill: dict) -> str:
+    def _process_oco_fill(self, symbol: str, pos, oco_id, fill: dict, release_exit_lock: bool = True) -> str:
         """Finalize a full or partial OCO fill dict detected from Binance.
 
         Returns one of: 'FULL_CLOSED', 'FULL_DEFERRED', 'PARTIAL_CLOSED', 'PARTIAL_DEFERRED', 'NO_FILL'.
@@ -1133,10 +1432,17 @@ class ScannerEngine:
                 ref_px = max(exit_px, pos.stop_loss) if pos.stop_loss > 0 else exit_px
             else:
                 ref_px = min(exit_px, pos.stop_loss) if pos.stop_loss > 0 else exit_px
+            eff_remaining = remaining
+            if hasattr(self.exchange, 'get_asset_total'):
+                try:
+                    actual_rem = self._get_position_total_balance(symbol, side=getattr(pos, 'side', 'LONG'))
+                    if actual_rem is not None and actual_rem >= 0.0:
+                        eff_remaining = min(remaining, float(actual_rem))
+                except Exception as exc:
+                    log.debug(f"[OCO FILL] Could not query actual remaining balance for {symbol}: {exc}")
             sellable_rem = (
-                self.exchange.is_sellable_qty(symbol, remaining, ref_px)
-                if hasattr(self.exchange, 'is_sellable_qty')
-                else True
+                False if eff_remaining <= 1e-8
+                else self._is_qty_sellable(symbol, eff_remaining, ref_px)
             )
             if sellable_rem:
                 log.info(
@@ -1144,10 +1450,17 @@ class ScannerEngine:
                     f"{fill_qty} / {pos.quantity} ({reason}) at {exit_px:.6f}; "
                     f"retaining remaining {remaining:.8f}"
                 )
-                if not self.risk_mgr.partial_close_position(
-                    symbol, fill_qty, exit_px, f"OCO_{reason}",
-                    clear_oco=True, fill_id=oco_fill_id,
-                ):
+                try:
+                    p_ok = self.risk_mgr.partial_close_position(
+                        symbol, fill_qty, exit_px, f"OCO_{reason}",
+                        clear_oco=True, fill_id=oco_fill_id, release_exit_lock=release_exit_lock,
+                    )
+                except TypeError:
+                    p_ok = self.risk_mgr.partial_close_position(
+                        symbol, fill_qty, exit_px, f"OCO_{reason}",
+                        clear_oco=True, fill_id=oco_fill_id,
+                    )
+                if not p_ok:
                     self._alert_throttled(
                         f"oco_partial_fail:{symbol}",
                         f"⚠️ Failed persisting OCO partial fill for {symbol}; retaining state for retry.",
@@ -1156,7 +1469,7 @@ class ScannerEngine:
                 return 'PARTIAL_CLOSED'
             log.info(
                 f"[DUST REMAINDER] {symbol} OCO filled {fill_qty} / {pos.quantity}; "
-                f"remainder {remaining:.8f} below exchange minQty/minNotional — finalizing close."
+                f"effective remainder {eff_remaining:.8f} below exchange minQty/minNotional — finalizing close."
             )
 
         log.info(f"[EXCHANGE FILL] {symbol} OCO leg filled ({reason}) qty={fill_qty} at {exit_px:.6f}")
@@ -1172,8 +1485,7 @@ class ScannerEngine:
         funding_usdt = 0.0
         if self._is_futures() and hasattr(self.exchange, 'get_funding_fee_since'):
             funding_usdt = float(self.exchange.get_funding_fee_since(symbol, int(pos.open_time * 1000)) or 0.0)
-            if pos.details is not None:
-                pos.details['funding_usdt'] = funding_usdt
+            self._update_pos_details(symbol, pos, updates={'funding_usdt': funding_usdt})
         fees_pct = float(getattr(cfg, 'ROUND_TRIP_FEE_PCT', 0.2) or 0.0)
         if prev_part_net_oco is None and prev_part_qty_oco > 0:
             prev_part_pnl_oco -= (2.0 * pos.entry_price * prev_part_qty_oco) * (fees_pct / 200.0)
@@ -1252,8 +1564,7 @@ class ScannerEngine:
                         f"[OCO SL MISSING] {symbol}: STOP_MARKET leg in {oco_id} is no longer active; "
                         f"marking oco_needs_sync to restore stop protection immediately!"
                     )
-                    pos.details['oco_needs_sync'] = True
-                    self.risk_mgr.persist_positions()
+                    self._update_pos_details(symbol, pos, updates={'oco_needs_sync': True}, persist=True)
             else:
                 open_orders = self.exchange.get_open_orders_strict(symbol)
                 if open_orders is not None and len(open_orders) == 0:
@@ -1277,17 +1588,18 @@ class ScannerEngine:
                     f"[OCO] {symbol}: OCO is no longer open but no filled SELL was found - "
                     f"clearing stale OCO link and marking oco_needs_sync; client-side exits stay active"
                 )
-                pos.details.pop('oco_order_list_id', None)
-                pos.details.pop('oco_stop_loss', None)
-                if getattr(cfg, 'USE_EXCHANGE_OCO', True):
-                    pos.details['oco_needs_sync'] = True
-                self.risk_mgr.persist_positions()
+                upd = {'oco_needs_sync': True} if getattr(cfg, 'USE_EXCHANGE_OCO', True) else None
+                self._update_pos_details(
+                    symbol, pos, updates=upd, pops=['oco_order_list_id', 'oco_stop_loss'], persist=True
+                )
         except Exception as e:
             log.warning(f"[MONITOR OCO CHECK] {symbol}: {e}")
         return False
 
-    def _check_oco_before_replacing_or_selling(self, symbol: str, pos, oco_id, tag: str) -> str:
-        """Right after cancel_open_orders(symbol) succeeds (which treats -2011 as True), check
+    def _check_oco_before_replacing_or_selling(
+        self, symbol: str, pos, oco_id, tag: str, release_exit_lock: bool = True
+    ) -> str:
+        """Right after cancelling an OCO (which treats -2011 as True), check
         whether the OCO actually executed just before cancellation.
 
         Returns one of: 'CLEAR', 'DEFER', 'FULL_CLOSED', 'FULL_DEFERRED', 'PARTIAL_CLOSED', 'PARTIAL_DEFERRED'.
@@ -1317,7 +1629,7 @@ class ScannerEngine:
                 )
                 return 'DEFER'
             if st == 'FILLED' and oco_res and float(oco_res.get('qty') or 0) > 0:
-                return self._process_oco_fill(symbol, pos, oco_id, oco_res)
+                return self._process_oco_fill(symbol, pos, oco_id, oco_res, release_exit_lock=release_exit_lock)
             return 'CLEAR'
 
         try:
@@ -1325,7 +1637,7 @@ class ScannerEngine:
         except TypeError:
             fill = self.exchange.get_last_sell_fill(symbol, since_ms)
         if fill and float(fill.get('qty', pos.quantity) if fill.get('qty') is not None else pos.quantity) > 0:
-            return self._process_oco_fill(symbol, pos, oco_id, fill)
+            return self._process_oco_fill(symbol, pos, oco_id, fill, release_exit_lock=release_exit_lock)
         return 'CLEAR'
 
     def _reconcile_startup_exits(self):
@@ -1422,19 +1734,19 @@ class ScannerEngine:
                     in_band = True
 
         if not in_band:
-            details.pop('oco_band_defer_action', None)
+            self._update_pos_details(symbol, pos, pops=['oco_band_defer_action'])
             return False
 
         # Defer at most once per consecutive band entry so a stuck/untriggered OCO never stalls exit
         if details.get('oco_band_defer_action') == action:
-            details.pop('oco_band_defer_action', None)
+            self._update_pos_details(symbol, pos, pops=['oco_band_defer_action'])
             log.warning(
                 f"[MONITOR OCO FALLBACK] {symbol} OCO {oco_id} still open on second tick at {action} "
                 f"({curr_price:.6f}); proceeding with client-side close"
             )
             return False
 
-        details['oco_band_defer_action'] = action
+        self._update_pos_details(symbol, pos, updates={'oco_band_defer_action': action})
         log.info(
             f"[MONITOR OCO ACTIVE] {symbol} price {curr_price:.6f} within active OCO {oco_id} "
             f"{action} band; deferring 1 tick to let exchange OCO fill"
@@ -1484,7 +1796,7 @@ class ScannerEngine:
                     self._close_position(symbol, pos, curr_price, action)
                 else:
                     if pos.details:
-                        pos.details.pop('oco_band_defer_action', None)
+                        self._update_pos_details(symbol, pos, pops=['oco_band_defer_action'])
                     if getattr(cfg, 'USE_EXCHANGE_OCO', True):
                         oco_id = pos.details.get('oco_order_list_id')
                         oco_sl = float(pos.details.get('oco_stop_loss', 0.0) or 0.0)
@@ -1493,8 +1805,11 @@ class ScannerEngine:
                         stop_changed = stop_moved or (
                             oco_id is not None and oco_sl > 0 and abs(pos.stop_loss - oco_sl) > 1e-9
                         )
-                        if stop_changed and (oco_id is not None or pos.details.get('oco_needs_sync')):
-                            pos.details['oco_needs_sync'] = True
+                        if (
+                            (stop_changed and (oco_id is not None or pos.details.get('oco_needs_sync')))
+                            or (stop_moved and pos.details.get('oco_filter_blocked_qty'))
+                        ):
+                            self._update_pos_details(symbol, pos, updates={'oco_needs_sync': True})
                         if pos.details.get('oco_needs_sync'):
                             self._sync_oco_stop(symbol, pos, curr_price)
             except Exception as e:
@@ -1505,16 +1820,20 @@ class ScannerEngine:
         so an untracked protective order is never left silently orphaned."""
         lid = oco.get('orderListId') if oco else None
         if lid is None:
-            pos.details.pop('oco_order_list_id', None)
-            pos.details.pop('oco_stop_loss', None)
-            pos.details['oco_needs_sync'] = True
-            self.risk_mgr.persist_positions()
+            self._update_pos_details(
+                symbol, pos,
+                updates={'oco_needs_sync': True},
+                pops=['oco_order_list_id', 'oco_stop_loss'],
+                persist=True,
+            )
             return False
 
-        pos.details['oco_order_list_id'] = lid
-        pos.details['oco_stop_loss'] = stop_loss_px
-        pos.details['oco_needs_sync'] = False
-        if self.risk_mgr.persist_positions():
+        if self._update_pos_details(
+            symbol, pos,
+            updates={'oco_order_list_id': lid, 'oco_stop_loss': stop_loss_px, 'oco_needs_sync': False},
+            pops=['oco_filter_blocked_qty'],
+            persist=True,
+        ):
             return True
 
         log.error(
@@ -1522,21 +1841,25 @@ class ScannerEngine:
             f"cancelling exchange OCO to avoid untracked protective order."
         )
         try:
-            cancelled = self.exchange.cancel_open_orders(symbol)
+            cancelled = self._cancel_tracked_oco(symbol, lid)
         except Exception as exc:
             log.warning(f"[{tag} ROLLBACK CANCEL ERROR] {symbol}: {exc}")
             cancelled = False
 
         if cancelled is not False:
-            pos.details.pop('oco_order_list_id', None)
-            pos.details.pop('oco_stop_loss', None)
-            pos.details['oco_needs_sync'] = True
-            self.risk_mgr.persist_positions()
+            self._update_pos_details(
+                symbol, pos,
+                updates={'oco_needs_sync': True},
+                pops=['oco_order_list_id', 'oco_stop_loss'],
+                persist=True,
+            )
             log.warning(f"[{tag} ROLLBACK] Cancelled unpersisted OCO {lid} for {symbol}; will re-sync on next tick.")
         else:
-            pos.details['oco_order_list_id'] = lid
-            pos.details['oco_stop_loss'] = stop_loss_px
-            pos.details['oco_needs_sync'] = True
+            self._update_pos_details(
+                symbol, pos,
+                updates={'oco_order_list_id': lid, 'oco_stop_loss': stop_loss_px, 'oco_needs_sync': True},
+                persist=False,
+            )
             log.error(
                 f"[{tag} ROLLBACK FAILED] Could not cancel unpersisted OCO {lid} for {symbol}; "
                 f"retaining in-memory oco_order_list_id and oco_needs_sync."
@@ -1556,81 +1879,60 @@ class ScannerEngine:
             else (curr_price <= pos.stop_loss * 1.002 or curr_price >= pos.take_profit * 0.998)
         )
         if too_close:
-            pos.details['oco_needs_sync'] = True
-            self.risk_mgr.persist_positions()
+            self._update_pos_details(symbol, pos, updates={'oco_needs_sync': True}, persist=True)
             log.info(f"[OCO SYNC DEFERRED] {symbol} price {curr_price:.6f} too close to SL/TP; will retry on next monitor tick")
             return
         try:
             old_oco_id = pos.details.get('oco_order_list_id')
             if old_oco_id is not None:
-                cancelled = self.exchange.cancel_open_orders(symbol)
+                cancelled = self._cancel_tracked_oco(symbol, old_oco_id)
                 if cancelled is False:
-                    pos.details['oco_needs_sync'] = True
-                    self.risk_mgr.persist_positions()
+                    self._update_pos_details(symbol, pos, updates={'oco_needs_sync': True}, persist=True)
                     log.warning(f"[OCO SYNC] {symbol} cancellation failed; keeping existing OCO id and retrying next tick")
                     return
                 oco_check = self._check_oco_before_replacing_or_selling(symbol, pos, old_oco_id, tag="OCO SYNC")
                 if oco_check in ('DEFER', 'FULL_CLOSED', 'FULL_DEFERRED', 'PARTIAL_DEFERRED'):
                     return
                 if oco_check == 'CLEAR':
-                    pos.details.pop('oco_order_list_id', None)
-                    pos.details.pop('oco_stop_loss', None)
-                    pos.details['oco_needs_sync'] = True
-                    if not self.risk_mgr.persist_positions():
+                    if not self._update_pos_details(
+                        symbol, pos,
+                        updates={'oco_needs_sync': True},
+                        pops=['oco_order_list_id', 'oco_stop_loss'],
+                        persist=True,
+                    ):
                         log.warning(f"[OCO SYNC] {symbol} failed persisting cleared OCO state after cancel; deferring replacement")
                         return
             elif hasattr(self.exchange, 'get_open_orders_strict'):
                 existing_open = self.exchange.get_open_orders_strict(symbol)
                 if existing_open is None:
-                    pos.details['oco_needs_sync'] = True
-                    self.risk_mgr.persist_positions()
+                    self._update_pos_details(symbol, pos, updates={'oco_needs_sync': True}, persist=True)
                     log.warning(f"[OCO SYNC DEFERRED] Could not verify open orders for {symbol}; deferring OCO placement")
                     return
                 if existing_open:
                     cancelled = self.exchange.cancel_open_orders(symbol)
                     if cancelled is False:
+                        upd = {'oco_needs_sync': True}
                         for ord_obj in existing_open:
                             ol_id = (ord_obj or {}).get('orderListId')
                             if ol_id not in (None, -1):
-                                pos.details['oco_order_list_id'] = ol_id
+                                upd['oco_order_list_id'] = ol_id
                                 break
-                        pos.details['oco_needs_sync'] = True
-                        self.risk_mgr.persist_positions()
+                        self._update_pos_details(symbol, pos, updates=upd, persist=True)
                         log.warning(f"[OCO SYNC] Untracked open orders exist for {symbol} and cancel failed; avoiding duplicate OCO")
                         return
 
             pos_side = getattr(pos, 'side', 'LONG')
             actual_qty = self._get_position_free_balance(symbol, side=pos_side)
-            if actual_qty <= 0:
-                if pos.details.get('oco_order_list_id') is None and not pos.details.get('pending_sell_client_oid'):
-                    try:
-                        try:
-                            still_held = self.exchange.verify_asset_holding(symbol, pos.quantity, side=pos_side)
-                        except TypeError:
-                            still_held = self.exchange.verify_asset_holding(symbol, pos.quantity)
-                        tot_q = self._get_position_total_balance(symbol, side=pos_side)
-                        if (not still_held) and tot_q <= 0:
-                            z_cnt = int(pos.details.get('_zero_bal_checks', 0) or 0) + 1
-                            pos.details['_zero_bal_checks'] = z_cnt
-                            if z_cnt >= 2:
-                                self.risk_mgr.validate_positions(self.exchange)
-                                self.sync_active_symbols()
-                                self._alert_throttled(
-                                    f"ghost_pos_cleared:{symbol}",
-                                    f"⚠️ {symbol} ({pos_side}) balance is 0 on Binance (closed externally or liquidated); freed trade slot.",
-                                )
-                                return
-                    except Exception:
-                        pass
-                pos.details['oco_needs_sync'] = True
-                self.risk_mgr.persist_positions()
-                log.warning(f"[OCO SYNC] {symbol} zero free balance ({actual_qty}) for {pos.quantity}; deferring OCO placement")
+            if not self._is_qty_sellable(symbol, actual_qty, curr_price):
+                self._handle_unsellable_or_flat_balance(
+                    symbol, pos, actual_qty, curr_price, context="OCO SYNC", had_oco=(old_oco_id is not None)
+                )
                 return
-            pos.details.pop('_zero_bal_checks', None)
+            self._update_pos_details(symbol, pos, pops=['_zero_bal_checks'])
             oco_qty = min(actual_qty, pos.quantity)
             oco = self._create_protective_order(symbol, oco_qty, pos.take_profit, pos.stop_loss, side=pos_side)
             if oco is None and getattr(self.exchange, 'last_oco_immediate_trigger', False):
-                # -2021: MARK_PRICE crossed or touched our new stop right after cancelling the old bracket!
+                # -2021 (Futures) / -2010 (Spot): price crossed SL or TP right after cancelling the old bracket!
                 try:
                     fresh_px = (
                         self.exchange.get_mark_price(symbol)
@@ -1639,40 +1941,53 @@ class ScannerEngine:
                     )
                 except Exception:
                     fresh_px = curr_price
-                breached = (
+                breached_sl = (
                     (fresh_px >= pos.stop_loss) if is_short_pos else (fresh_px <= pos.stop_loss)
                 ) if fresh_px > 0 else False
-                if breached:
+                breached_tp = (
+                    (pos.take_profit > 0 and fresh_px <= pos.take_profit)
+                    if is_short_pos
+                    else (pos.take_profit > 0 and fresh_px >= pos.take_profit)
+                ) if fresh_px > 0 else False
+                if breached_sl:
                     log.warning(
-                        f"[OCO SYNC -2021 EXIT] {symbol} ({pos_side}) mark {fresh_px:.6f} already breached "
+                        f"[OCO SYNC TRIGGER EXIT] {symbol} ({pos_side}) price {fresh_px:.6f} already breached "
                         f"SL {pos.stop_loss:.6f} after cancel -> closing immediately to avoid unprotected position!"
                     )
                     self._close_position(symbol, pos, fresh_px, "STOP_LOSS")
                     return
-                # Brief wick flickered back inside: nudge stop 0.25% outside mark ONLY if it does NOT widen SL past
+                if breached_tp:
+                    log.info(
+                        f"[OCO SYNC TRIGGER TP] {symbol} ({pos_side}) price {fresh_px:.6f} already reached "
+                        f"TP {pos.take_profit:.6f} after cancel -> closing TAKE_PROFIT immediately!"
+                    )
+                    self._close_position(symbol, pos, fresh_px, "TAKE_PROFIT")
+                    return
+                # Brief wick flickered back inside: nudge stop 0.25% outside price ONLY if it does NOT widen SL past
                 # the existing stop / locked Break-Even floor; otherwise close immediately to preserve profit/risk limit!
                 if fresh_px > 0:
                     nudged_sl = (fresh_px * 1.0025) if is_short_pos else (fresh_px * 0.9975)
                     would_widen = (nudged_sl > pos.stop_loss) if is_short_pos else (nudged_sl < pos.stop_loss)
                     if would_widen:
                         log.warning(
-                            f"[OCO SYNC -2021 GUARD] {symbol} ({pos_side}) nudged SL {nudged_sl:.6f} would widen "
-                            f"past protected SL {pos.stop_loss:.6f} (mark={fresh_px:.6f}) -> closing to protect stop floor!"
+                            f"[OCO SYNC TRIGGER GUARD] {symbol} ({pos_side}) nudged SL {nudged_sl:.6f} would widen "
+                            f"past protected SL {pos.stop_loss:.6f} (price={fresh_px:.6f}) -> closing to protect stop floor!"
                         )
                         self._close_position(symbol, pos, fresh_px, "STOP_LOSS")
                         return
                     oco = self._create_protective_order(symbol, oco_qty, pos.take_profit, nudged_sl, side=pos_side)
                     if oco and oco.get('orderListId') is not None:
                         pos.stop_loss = nudged_sl
-                        self._record_or_rollback_oco(symbol, pos, oco, nudged_sl, tag="OCO SYNC -2021 NUDGE")
-                        log.info(f"[OCO SYNC] {symbol} recovered -2021 with tighter exchange SL {nudged_sl:.6f}")
+                        self._record_or_rollback_oco(symbol, pos, oco, nudged_sl, tag="OCO SYNC TRIGGER NUDGE")
+                        log.info(f"[OCO SYNC] {symbol} recovered immediate-trigger reject with tighter exchange SL {nudged_sl:.6f}")
                         return
             if oco is None and getattr(self.exchange, 'last_oco_filter_rejected', False):
-                pos.details.pop('oco_order_list_id', None)
-                pos.details.pop('oco_stop_loss', None)
-                pos.details['oco_needs_sync'] = False
-                pos.details['oco_filter_blocked_qty'] = round(oco_qty, 8)
-                self.risk_mgr.persist_positions()
+                self._update_pos_details(
+                    symbol, pos,
+                    updates={'oco_needs_sync': False, 'oco_filter_blocked_qty': round(oco_qty, 8)},
+                    pops=['oco_order_list_id', 'oco_stop_loss'],
+                    persist=True,
+                )
                 log.warning(
                     f"[OCO SYNC SKIPPED] {symbol} qty={oco_qty} rejected by exchange filters (-1013/minQty); "
                     f"disabling OCO re-sync loop and relying on client-side monitor."
@@ -1681,15 +1996,14 @@ class ScannerEngine:
                 log.info(f"[OCO SYNC] {symbol} exchange OCO stop updated to {pos.stop_loss:.6f}")
             elif not oco or oco.get('orderListId') is None:
                 log.warning(f"[OCO SYNC] {symbol} OCO replacement returned None; will retry on next monitor tick")
-                if self._is_futures():
-                    self._alert_throttled(
-                        f"fut_sync_no_stop:{symbol}",
-                        f"🚨 CRITICAL: {symbol} replacement STOP_MARKET failed during OCO sync! "
-                        f"Client-side 30s monitor active & retrying every tick.",
-                    )
+                stop_lbl = "STOP_MARKET" if self._is_futures() else "OCO stop-loss"
+                self._alert_throttled(
+                    f"sync_no_stop:{symbol}",
+                    f"🚨 CRITICAL: {symbol} replacement {stop_lbl} failed during OCO sync! "
+                    f"Client-side 30s monitor active & retrying every tick.",
+                )
         except Exception as e:
-            pos.details['oco_needs_sync'] = True
-            self.risk_mgr.persist_positions()
+            self._update_pos_details(symbol, pos, updates={'oco_needs_sync': True}, persist=True)
             log.warning(f"[OCO SYNC ERROR] {symbol}: {e}")
 
     def _reconcile_pending_sell(self, symbol: str, pos, curr_price: float, default_reason: str = "PENDING_SELL") -> str:
@@ -1710,10 +2024,11 @@ class ScannerEngine:
         state, order = self.exchange.reconcile_client_order_strict(symbol, oid)
 
         if state == 'NOT_FOUND':
-            pos.details.pop('pending_sell_client_oid', None)
-            pos.details.pop('pending_sell_reason', None)
-            pos.details.pop('pending_sell_qty', None)
-            self.risk_mgr.persist_positions()
+            self._update_pos_details(
+                symbol, pos,
+                pops=['pending_sell_client_oid', 'pending_sell_reason', 'pending_sell_qty'],
+                persist=True,
+            )
             return 'CLEARED'
 
         if state != 'FOUND' or not order:
@@ -1733,12 +2048,17 @@ class ScannerEngine:
 
         exec_qty = self._extract_order_exec_qty(order)
         if exec_qty <= 0:
-            pos.details.pop('pending_sell_client_oid', None)
-            pos.details.pop('pending_sell_reason', None)
-            pos.details.pop('pending_sell_qty', None)
-            if pos.details.get('oco_order_list_id') is None and getattr(cfg, 'USE_EXCHANGE_OCO', True):
-                pos.details['oco_needs_sync'] = True
-            self.risk_mgr.persist_positions()
+            upd = (
+                {'oco_needs_sync': True}
+                if (pos.details.get('oco_order_list_id') is None and getattr(cfg, 'USE_EXCHANGE_OCO', True))
+                else None
+            )
+            self._update_pos_details(
+                symbol, pos,
+                updates=upd,
+                pops=['pending_sell_client_oid', 'pending_sell_reason', 'pending_sell_qty'],
+                persist=True,
+            )
             log.info(f"[PENDING SELL] {symbol} {oid} terminated with 0 executed qty; cleared lock")
             return 'CLEARED'
 
@@ -1752,7 +2072,7 @@ class ScannerEngine:
         order_id = order.get('orderId')
         fill_id = str(sell_oid or (f"ORD:{order_id}" if order_id is not None else "")) or None
 
-        # Reconcile partial fills: keep remaining position open when it is still sellable on Binance
+        # C-3(c): Reconcile partial fills against ACTUAL remaining exchange balance to avoid phantom partial deadlocks
         remaining = pos.quantity - exec_qty
         is_short_pos = bool(getattr(pos, 'is_short', False))
         if exec_qty < pos.quantity * 0.99 and remaining > 1e-8:
@@ -1760,10 +2080,17 @@ class ScannerEngine:
                 ref_px = max(exit_price, pos.stop_loss) if pos.stop_loss > 0 else exit_price
             else:
                 ref_px = min(exit_price, pos.stop_loss) if pos.stop_loss > 0 else exit_price
+            eff_remaining = remaining
+            if hasattr(self.exchange, 'get_asset_total'):
+                try:
+                    actual_rem = self._get_position_total_balance(symbol, side=getattr(pos, 'side', 'LONG'))
+                    if actual_rem is not None and actual_rem >= 0.0:
+                        eff_remaining = min(remaining, float(actual_rem))
+                except Exception as exc:
+                    log.debug(f"[FINALIZE SELL] Could not query actual remaining balance for {symbol}: {exc}")
             sellable_rem = (
-                self.exchange.is_sellable_qty(symbol, remaining, ref_px)
-                if hasattr(self.exchange, 'is_sellable_qty')
-                else True
+                False if eff_remaining <= 1e-8
+                else self._is_qty_sellable(symbol, eff_remaining, ref_px)
             )
             if sellable_rem:
                 if not self.risk_mgr.partial_close_position(
@@ -1780,10 +2107,10 @@ class ScannerEngine:
                 return
             log.info(
                 f"[DUST REMAINDER] {symbol}: sold {exec_qty} / {pos.quantity}; "
-                f"remainder {remaining:.8f} below exchange minQty/minNotional — finalizing close."
+                f"effective remainder {eff_remaining:.8f} below exchange minQty/minNotional — finalizing close."
             )
 
-        # Full fill (or dust remainder): compute net realized P&L (after estimated round-trip fees & Futures funding)
+        # Full fill (or dust/flat remainder): compute net realized P&L (after estimated round-trip fees & Futures funding)
         dt_prev_sell = pos.details or {}
         prev_part_net_sell = dt_prev_sell.get('partial_realized_net_pnl_usdt')
         prev_part_pnl_sell = float(
@@ -1794,8 +2121,7 @@ class ScannerEngine:
         funding_usdt = 0.0
         if self._is_futures() and hasattr(self.exchange, 'get_funding_fee_since'):
             funding_usdt = float(self.exchange.get_funding_fee_since(symbol, int(pos.open_time * 1000)) or 0.0)
-            if pos.details is not None:
-                pos.details['funding_usdt'] = funding_usdt
+            self._update_pos_details(symbol, pos, updates={'funding_usdt': funding_usdt})
         fees_pct = float(getattr(cfg, 'ROUND_TRIP_FEE_PCT', 0.2) or 0.0)
         if prev_part_net_sell is None and prev_part_qty_sell > 0:
             prev_part_pnl_sell -= (2.0 * pos.entry_price * prev_part_qty_sell) * (fees_pct / 200.0)
@@ -1865,7 +2191,7 @@ class ScannerEngine:
             old_oco_id = pos.details.get('oco_order_list_id')
             had_oco = old_oco_id is not None
             if had_oco:
-                cancelled = self.exchange.cancel_open_orders(symbol)
+                cancelled = self._cancel_tracked_oco(symbol, old_oco_id)
                 if cancelled is False:
                     self.risk_mgr.persist_positions()
                     log.warning(
@@ -1878,32 +2204,25 @@ class ScannerEngine:
                     )
                     self.risk_mgr.complete_exit(symbol)
                     return
-                oco_check = self._check_oco_before_replacing_or_selling(symbol, pos, old_oco_id, tag="CLOSE OCO CHECK")
+                oco_check = self._check_oco_before_replacing_or_selling(
+                    symbol, pos, old_oco_id, tag="CLOSE OCO CHECK", release_exit_lock=False
+                )
                 if oco_check in ('DEFER', 'FULL_CLOSED', 'FULL_DEFERRED', 'PARTIAL_DEFERRED'):
                     self.risk_mgr.complete_exit(symbol)
                     return
                 if oco_check == 'CLEAR':
-                    pos.details.pop('oco_order_list_id', None)
-                    pos.details.pop('oco_stop_loss', None)
+                    self._update_pos_details(symbol, pos, pops=['oco_order_list_id', 'oco_stop_loss'])
 
             pos_side = getattr(pos, 'side', 'LONG')
             actual_qty = self._get_position_free_balance(symbol, side=pos_side)
-            if actual_qty <= 0:
-                total_qty = self._get_position_total_balance(symbol, side=pos_side)
-                if had_oco and total_qty > 0 and getattr(cfg, 'USE_EXCHANGE_OCO', True):
-                    pos.details['oco_needs_sync'] = True
-                self.risk_mgr.persist_positions()
-                log.warning(
-                    f"[CLOSE DEFERRED] {symbol} has zero free balance (free={actual_qty}, total={total_qty}); "
-                    f"refusing phantom/duplicate market sell."
-                )
-                self._alert_throttled(
-                    f"close_zero_bal:{symbol}",
-                    f"⚠️ {symbol} exit deferred: free balance={actual_qty}, total={total_qty}.",
+            if not self._is_qty_sellable(symbol, actual_qty, curr_price):
+                self._handle_unsellable_or_flat_balance(
+                    symbol, pos, actual_qty, curr_price, context="CLOSE", had_oco=had_oco
                 )
                 self.risk_mgr.complete_exit(symbol)
                 return
 
+            self._update_pos_details(symbol, pos, pops=['_zero_bal_checks'])
             # Close the POSITION, never more: free balance on Spot may include unrelated holdings of the same coin
             sell_qty = min(actual_qty, pos.quantity)
             exit_oid_side = 'BUY' if getattr(pos, 'is_short', False) else 'SELL'
@@ -1914,16 +2233,21 @@ class ScannerEngine:
                 else None
             )
             if sell_oid:
-                pos.details['pending_sell_client_oid'] = sell_oid
-                pos.details['pending_sell_reason'] = reason
-                pos.details['pending_sell_qty'] = sell_qty
-            if not self.risk_mgr.persist_positions():
-                if sell_oid:
-                    pos.details.pop('pending_sell_client_oid', None)
-                    pos.details.pop('pending_sell_reason', None)
-                    pos.details.pop('pending_sell_qty', None)
-                if had_oco:
-                    pos.details['oco_needs_sync'] = True
+                persisted = self._update_pos_details(
+                    symbol, pos,
+                    updates={
+                        'pending_sell_client_oid': sell_oid,
+                        'pending_sell_reason': reason,
+                        'pending_sell_qty': sell_qty,
+                    },
+                    persist=True,
+                )
+            else:
+                persisted = self.risk_mgr.persist_positions()
+            if not persisted:
+                upd = {'oco_needs_sync': True} if had_oco else None
+                pops = ['pending_sell_client_oid', 'pending_sell_reason', 'pending_sell_qty'] if sell_oid else None
+                self._update_pos_details(symbol, pos, updates=upd, pops=pops, persist=False)
                 log.error(
                     f"[CLOSE ABORTED] Failed to persist positions state before market sell for {symbol}; "
                     f"refusing unrecorded sell."
@@ -1939,10 +2263,15 @@ class ScannerEngine:
 
             def _rotate_sell_oid(new_oid: str) -> bool:
                 nonlocal sell_oid
-                pos.details['pending_sell_client_oid'] = new_oid
-                pos.details['pending_sell_reason'] = reason
-                pos.details['pending_sell_qty'] = sell_qty
-                if self.risk_mgr.persist_positions():
+                if self._update_pos_details(
+                    symbol, pos,
+                    updates={
+                        'pending_sell_client_oid': new_oid,
+                        'pending_sell_reason': reason,
+                        'pending_sell_qty': sell_qty,
+                    },
+                    persist=True,
+                ):
                     sell_oid = new_oid
                     return True
                 return False
@@ -1960,15 +2289,15 @@ class ScannerEngine:
                 ):
                     state, rec = self.exchange.reconcile_client_order_strict(symbol, sell_oid)
                     if state == 'NOT_FOUND':
-                        pos.details.pop('pending_sell_client_oid', None)
-                        pos.details.pop('pending_sell_reason', None)
-                        pos.details.pop('pending_sell_qty', None)
+                        self._update_pos_details(
+                            symbol, pos,
+                            pops=['pending_sell_client_oid', 'pending_sell_reason', 'pending_sell_qty'],
+                        )
                     elif state == 'FOUND' and rec is not None:
                         order = rec
                     else:
-                        if had_oco:
-                            pos.details['oco_needs_sync'] = True
-                        self.risk_mgr.persist_positions()
+                        upd = {'oco_needs_sync': True} if had_oco else None
+                        self._update_pos_details(symbol, pos, updates=upd, persist=True)
                         log.warning(
                             f"[CLOSE UNCERTAIN] Market sell {sell_oid} status unverified for {symbol}; "
                             f"retaining pending_sell_client_oid to reconcile before any retry."
@@ -1981,14 +2310,14 @@ class ScannerEngine:
                         return
                 else:
                     if sell_oid:
-                        pos.details.pop('pending_sell_client_oid', None)
-                        pos.details.pop('pending_sell_reason', None)
-                        pos.details.pop('pending_sell_qty', None)
+                        self._update_pos_details(
+                            symbol, pos,
+                            pops=['pending_sell_client_oid', 'pending_sell_reason', 'pending_sell_qty'],
+                        )
 
             if order and not self._order_is_terminal(order):
-                if had_oco:
-                    pos.details['oco_needs_sync'] = True
-                self.risk_mgr.persist_positions()
+                upd = {'oco_needs_sync': True} if had_oco else None
+                self._update_pos_details(symbol, pos, updates=upd, persist=True)
                 log.warning(
                     f"[CLOSE UNRESOLVED] Sell order {sell_oid} for {symbol} is non-terminal "
                     f"(status={order.get('status')}, executedQty={order.get('executedQty', 0)}); "
@@ -1999,13 +2328,9 @@ class ScannerEngine:
 
             exec_qty = self._extract_order_exec_qty(order)
             if not order or exec_qty <= 0:
-                if sell_oid:
-                    pos.details.pop('pending_sell_client_oid', None)
-                    pos.details.pop('pending_sell_reason', None)
-                    pos.details.pop('pending_sell_qty', None)
-                if had_oco:
-                    pos.details['oco_needs_sync'] = True
-                self.risk_mgr.persist_positions()
+                upd = {'oco_needs_sync': True} if had_oco else None
+                pops = ['pending_sell_client_oid', 'pending_sell_reason', 'pending_sell_qty'] if sell_oid else None
+                self._update_pos_details(symbol, pos, updates=upd, pops=pops, persist=True)
                 log.error(
                     f"[CLOSE ABORTED] Market sell failed or executed 0 qty for {symbol}; "
                     f"keeping position open for retry on next monitor tick."
@@ -2103,6 +2428,23 @@ def print_banner():
     log.info(f"  Cooldown     : {getattr(cfg, 'SYMBOL_COOLDOWN_SEC', 3600)}s normal / {getattr(cfg, 'COOLDOWN_AFTER_SL_SEC', 43200)}s after losing SL")
     log.info("==============================================================")
 
+def _register_shutdown_signals(engine, stop_event: threading.Event):
+    """Register graceful SIGINT and SIGTERM handlers so systemd stop/restart never kills mid-order."""
+    def _handle_shutdown(signum, _frame):
+        try:
+            sig_name = signal.Signals(signum).name
+        except Exception:
+            sig_name = str(signum)
+        log.info(f"[SHUTDOWN] Received {sig_name} — stopping bot gracefully...")
+        engine.stop()
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _handle_shutdown)
+    if hasattr(signal, 'SIGTERM'):
+        signal.signal(signal.SIGTERM, _handle_shutdown)
+    return _handle_shutdown
+
+
 def main():
     print_banner()
 
@@ -2135,13 +2477,18 @@ def main():
     engine.send_startup_notification()
     engine.start()
 
-    log.info("Bot running - Scanner Engine active. Press Ctrl+C to exit.")
+    stop_event = threading.Event()
+    _register_shutdown_signals(engine, stop_event)
+
+    log.info("Bot running - Scanner Engine active. Press Ctrl+C (or send SIGTERM) to exit.")
 
     try:
-        while True:
-            time.sleep(1)
+        while not stop_event.is_set():
+            stop_event.wait(timeout=1.0)
     except KeyboardInterrupt:
         log.info("Shutting down bot...")
+        engine.stop()
+    finally:
         engine.stop()
         log.info("Bot stopped.")
 

@@ -160,20 +160,22 @@ class MarketScanner:
         max_scan = getattr(self.cfg, 'MAX_SCAN_CANDIDATES', 60)
         passed_prefilter = passed_prefilter[:max_scan]
 
-        # Pin validated Futures CTA majors so temporary meme-coin volume surges never crowd ADA/LINK/AVAX/DOT/ARB out of the Top N
-        if (
-            str(getattr(self.cfg, 'TRADING_MARKET', 'spot') or 'spot').lower() == 'futures'
-            and getattr(self.cfg, 'ENABLE_CTA_TREND_ENGINE', False)
-            and getattr(self.cfg, 'CTA_FUTURES_MAJORS_ONLY', False)
-        ):
-            avail_set = set(candidates)
-            pinned = [
-                m for m in (getattr(self.cfg, 'CTA_FUTURES_MAJORS', []) or [])
-                if m in avail_set and m not in passed_prefilter and m in tickers_24h
-            ]
-            if pinned:
-                passed_prefilter.extend(pinned)
-                log.info(f"[SCANNER] Pinned {len(pinned)} CTA major(s) outside Top-{max_scan} volume window: {', '.join(pinned)}")
+        # Pin validated CTA majors so quiet weekends or meme-coin volume surges never crowd majors out of the Top N
+        if getattr(self.cfg, 'ENABLE_CTA_TREND_ENGINE', False):
+            pin_list = []
+            if is_fut and getattr(self.cfg, 'CTA_FUTURES_MAJORS_ONLY', False):
+                pin_list = list(getattr(self.cfg, 'CTA_FUTURES_MAJORS', []) or [])
+            elif (not is_fut) and getattr(self.cfg, 'CTA_SPOT_MAJORS_ONLY', False):
+                pin_list = list(getattr(self.cfg, 'CTA_SPOT_MAJORS', []) or [])
+            if pin_list:
+                avail_set = set(candidates)
+                pinned = [
+                    m for m in pin_list
+                    if m in avail_set and m not in passed_prefilter and m in tickers_24h
+                ]
+                if pinned:
+                    passed_prefilter.extend(pinned)
+                    log.info(f"[SCANNER] Pinned {len(pinned)} CTA major(s) outside Top-{max_scan} volume window: {', '.join(pinned)}")
 
         self._last_tickers_24h = tickers_24h
         results = []
@@ -199,9 +201,9 @@ class MarketScanner:
                 if res and res.score >= min_score_cfg:
                     results.append(res)
 
-        # Rank by 4h CTA priority + 30d Relative Strength vs BTC when enabled (Upgrade C: 6Y DD -11.2%, Return 2.2x)
-        is_fut = str(getattr(self.cfg, 'TRADING_MARKET', 'spot') or 'spot').lower() == 'futures'
-        if is_fut and getattr(self.cfg, 'ENABLE_RS30_RANKING', False):
+        # Always prioritize 4h CTA Trend over mean-reversion on BOTH Spot and Futures,
+        # and apply 30d Relative Strength vs BTC ranking whenever ENABLE_RS30_RANKING is enabled
+        if getattr(self.cfg, 'ENABLE_RS30_RANKING', False):
             results.sort(
                 key=lambda x: (
                     1 if getattr(x, 'candidate_type', '') == 'cta_trend' else 0,
@@ -213,7 +215,11 @@ class MarketScanner:
             )
         else:
             results.sort(
-                key=lambda x: (round(float(x.score), 4), float(getattr(x, 'breakout_atr_ratio', 0.0) or 0.0)),
+                key=lambda x: (
+                    1 if getattr(x, 'candidate_type', '') == 'cta_trend' else 0,
+                    round(float(x.score), 4),
+                    float(getattr(x, 'breakout_atr_ratio', 0.0) or 0.0),
+                ),
                 reverse=True,
             )
         top_n = getattr(self.cfg, 'SCANNER_TOP_N', 5)
@@ -352,11 +358,10 @@ class MarketScanner:
             if t_side is None:
                 return None
 
-            # Upgrade C: Free 4h taker-buy order-flow confirmation (column 9 of klines; 6Y IS & OOS verified!)
+            # Upgrade C: Free 4h taker-buy order-flow confirmation (column 9 of klines; respected on both Spot & Futures when enabled)
             tbr_val = None
             if (
-                is_futures
-                and getattr(self.cfg, 'CTA_REQUIRE_TAKER_BUY_CONFIRM', False)
+                getattr(self.cfg, 'CTA_REQUIRE_TAKER_BUY_CONFIRM', False)
                 and 'tb_base' in df_closed.columns
             ):
                 v_last = float(vol.iloc[-1])
@@ -421,9 +426,9 @@ class MarketScanner:
             adx_val = float(dx.ewm(alpha=1 / 14, adjust=False).mean().fillna(0.0).iloc[-1])
             is_aplus = bool(abs(forecast) >= 1.6 and vol_ratio >= 1.5 and adx_val >= 25.0)
 
-            # 30-day directional Relative Strength vs BTC (strongest longs / weakest shorts)
+            # 30-day directional Relative Strength vs BTC (strongest longs / weakest shorts; works on both Spot & Futures)
             rs_30d = 0.0
-            if is_futures and getattr(self.cfg, 'ENABLE_RS30_RANKING', False) and symbol != 'BTCUSDT' and len(close) >= 182:
+            if getattr(self.cfg, 'ENABLE_RS30_RANKING', False) and symbol != 'BTCUSDT' and len(close) >= 182:
                 btc_ret = self._get_btc_30d_return()
                 c_30 = float(close.iloc[-181])
                 if btc_ret is not None and c_30 > 0:
@@ -434,7 +439,7 @@ class MarketScanner:
             score = round(90.0 + min(abs(forecast), 6.0), 2)
             label = "20d Donchian breakout" if t_side == 'LONG' else "20d Donchian breakdown"
             aplus_tag = " [A+]" if is_aplus else ""
-            rs_tag = f", RS30={rs_30d * 100:+.1f}%" if (is_futures and getattr(self.cfg, 'ENABLE_RS30_RANKING', False)) else ""
+            rs_tag = f", RS30={rs_30d * 100:+.1f}%" if getattr(self.cfg, 'ENABLE_RS30_RANKING', False) else ""
             tbr_tag = f", TBR={tbr_val:.2f}" if tbr_val is not None else ""
             return ScanResult(
                 symbol=symbol,
@@ -502,7 +507,11 @@ class MarketScanner:
 
         self._scan_kline_cache.cache = {}
         try:
-            run_cap_long = (not is_futures) or bool(getattr(self.cfg, 'FUTURES_ENABLE_CAPITULATION_LONG', False))
+            run_cap_long = (
+                bool(getattr(self.cfg, 'FUTURES_ENABLE_CAPITULATION_LONG', False))
+                if is_futures
+                else bool(getattr(self.cfg, 'SPOT_ENABLE_CAPITULATION_LONG', True))
+            )
             best_long = None
             if run_cap_long and direction in ('both', 'long_only'):
                 if dual_tf and symbol in one_hour_only:
@@ -575,7 +584,14 @@ class MarketScanner:
                 candidates_out = [c for c in candidates_out if self._is_regime_allowed(c, btc_regime, is_futures)]
             if not candidates_out:
                 return None
-            candidates_out.sort(key=lambda x: (round(float(x.score), 4), float(getattr(x, 'breakout_atr_ratio', 0.0) or 0.0)), reverse=True)
+            candidates_out.sort(
+                key=lambda x: (
+                    1 if getattr(x, 'candidate_type', '') == 'cta_trend' else 0,
+                    round(float(x.score), 4),
+                    float(getattr(x, 'breakout_atr_ratio', 0.0) or 0.0),
+                ),
+                reverse=True,
+            )
             return candidates_out[0]
         finally:
             self._scan_kline_cache.cache = None

@@ -75,6 +75,8 @@ FUTURES_SHORT_MAX_24H_PUMP_PCT = float(os.getenv('FUTURES_SHORT_MAX_24H_PUMP_PCT
 # disable both on Futures by default so capital focuses strictly on the 3 proven engines (4h CTA LONG/SHORT + 1h FS LONG).
 FUTURES_ENABLE_CAPITULATION_LONG = os.getenv('FUTURES_ENABLE_CAPITULATION_LONG', 'False').lower() in ('true', '1', 't')
 FUTURES_ENABLE_CLIMAX_SHORT = os.getenv('FUTURES_ENABLE_CLIMAX_SHORT', 'False').lower() in ('true', '1', 't')
+# Spot 15m/1h Capitulation toggle (default True for backward compatibility; set False to focus Spot strictly on 4h CTA Trend)
+SPOT_ENABLE_CAPITULATION_LONG = os.getenv('SPOT_ENABLE_CAPITULATION_LONG', 'True').lower() in ('true', '1', 't')
 
 # --- 1c. 4h Multi-Speed CTA Trend Rider Engine (Spot Bull Breakouts + Futures Bull/Bear Trends) ---
 ENABLE_CTA_TREND_ENGINE = os.getenv('ENABLE_CTA_TREND_ENGINE', 'True').lower() in ('true', '1', 't')

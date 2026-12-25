@@ -2430,7 +2430,8 @@ class TestHardeningRegressionSuite(InTempDir):
                 "fills": [{"price": "100.0", "qty": "1.0", "commission": "0.0", "commissionAsset": "BNB"}],
             }
         )
-        # Wide stop (ATR=2.0 on $100 -> 4.8*ATR = 9.6%, capped at 5.0% SL + 0.30% cost buffer = 5.30% -> 2.5%/5.30% * $60 = $28.30)
+        # Wide stop (ATR=2.0 on $100 -> 4.8*ATR = 9.6%, capped at 5.0% SL + 0.30% cost buffer = 5.30%;
+        # C-6: risk is sized off total_equity ($100 * 2.5% = $2.50 -> $2.50 / 0.053 = $47.17), capped by MAX_TRADE_USDT ($60))
         res_wide = ScanResult(
             symbol="WIDEUSDT", score=85.0, raw_score=85.0, pump_penalty=0.0, reason="Test",
             close_price=100.0, rsi=18.0, volume_ratio=2.5, pct_change_24h=-5.0, atr=2.0,
@@ -2438,7 +2439,7 @@ class TestHardeningRegressionSuite(InTempDir):
         )
         eng._execute_entry(res_wide)
         self.assertEqual(len(bought_amounts), 1)
-        self.assertAlmostEqual(bought_amounts[0][1], 1.5 / 0.053, places=2)
+        self.assertAlmostEqual(bought_amounts[0][1], 2.5 / 0.053, places=2)
 
     def test_telegram_card_design_and_dashboard_state(self):
         from notifier import TelegramNotifier

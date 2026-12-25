@@ -208,6 +208,7 @@ class RiskManager:
         self._last_checked_balance: Optional[float] = None
         self._today = datetime.now(timezone.utc).date()
         self._halted = False
+        self._peak_halted = False
         self._last_halt_reason = ""
         self._exiting_symbols: Set[str] = set()
         self.exchange = None
@@ -297,6 +298,48 @@ class RiskManager:
         """Release exit lock on a symbol."""
         with self._lock:
             self._exiting_symbols.discard(symbol)
+
+    def update_position_details(
+        self,
+        symbol: str,
+        updates: Optional[dict] = None,
+        pops: Optional[List[str]] = None,
+        persist: bool = False,
+    ) -> bool:
+        """Atomically mutate Position.details under RiskManager._lock (and optionally persist positions.json)."""
+        with self._lock:
+            pos = self._positions.get(symbol)
+            if not pos:
+                return False
+            if pos.details is None:
+                pos.details = {}
+            if pops:
+                for key in pops:
+                    pos.details.pop(key, None)
+            if updates:
+                pos.details.update(updates)
+            if persist:
+                return self._save_positions()
+            return True
+
+    def remove_ghost_position(self, symbol: str, reason: str = "UNSELLABLE_OR_ZERO_BALANCE") -> bool:
+        """Force-clear a ghost or unsellable dust position from positions.json and release its trade slot."""
+        with self._lock:
+            pos = self._positions.get(symbol)
+            if not pos:
+                self._exiting_symbols.discard(symbol)
+                return False
+            self._positions.pop(symbol, None)
+            if not self._save_positions():
+                self._positions[symbol] = pos
+                self._exiting_symbols.discard(symbol)
+                log.error(
+                    f"[GHOST CLEAR FAILED] Could not persist removal of {symbol} ({reason}); keeping position for retry."
+                )
+                return False
+            self._exiting_symbols.discard(symbol)
+            log.warning(f"[GHOST CLEARED] Removed {symbol} ({pos.side}, qty={pos.quantity}) — {reason}")
+            return True
 
     def _risk_params(self, kind: str, entry_price: float, atr_value: float = 0.0, side: str = "LONG"):
         return compute_stops(self.cfg, kind, entry_price, atr_value, side=side)
@@ -447,11 +490,13 @@ class RiskManager:
         exit_reason: str,
         clear_oco: bool = False,
         fill_id: str = None,
+        release_exit_lock: bool = True,
     ) -> bool:
         """Record realized P&L on a partially filled sell order and retain the remaining position."""
         with self._lock:
             pos = self._positions.get(symbol)
-            self._exiting_symbols.discard(symbol)
+            if release_exit_lock:
+                self._exiting_symbols.discard(symbol)
             if not pos or sold_qty <= 0:
                 return False
 
@@ -893,9 +938,10 @@ class RiskManager:
             return self._save_positions()
 
     def reset_circuit_breaker(self, new_baseline: Optional[float] = None) -> bool:
-        """Reset peak & daily equity baselines, clear active halt, and clear manual consecutive-loss pause."""
+        """Reset peak & daily equity baselines, clear active halt & peak-DD latch, and clear consecutive-loss pause."""
         with self._lock:
             self._halted = False
+            self._peak_halted = False
             self._last_halt_reason = ""
             self._consecutive_losses = 0
             self._loss_halt_until = 0.0
@@ -907,20 +953,24 @@ class RiskManager:
 
     def check_circuit_breaker(self, current_balance: float) -> bool:
         """Check daily loss and multi-day peak-equity drawdown circuit breakers.
-        Pass total portfolio value, not just USDT cash. Latches halt for the rest of the UTC day.
+        Pass total portfolio value, not just USDT cash. Daily loss latches for the rest of the UTC day;
+        Peak equity drawdown persists across UTC rollovers & restarts until explicit reset_circuit_breaker().
         """
         with self._lock:
             if current_balance <= 0:
                 log.warning(f"[CIRCUIT BREAKER] Ignoring non-positive portfolio balance ({current_balance})")
-                return self._halted
+                return bool(self._halted or self._peak_halted)
 
             state_dirty = False
             today = datetime.now(timezone.utc).date()
             if today != self._today:
                 self._today = today
                 self._daily_start_bal = current_balance
-                self._halted = False
-                self._last_halt_reason = ""
+                if not self._peak_halted:
+                    self._halted = False
+                    self._last_halt_reason = ""
+                else:
+                    self._halted = True
                 state_dirty = True
 
             if self._daily_start_bal is None or self._daily_start_bal <= 0:
@@ -960,8 +1010,9 @@ class RiskManager:
                 self._peak_balance = current_balance
                 state_dirty = True
 
-            # Once tripped on a given UTC day, stay latched for the rest of the day even on minor price rebounds
-            if self._halted:
+            # Once tripped on a given UTC day (or permanently on Peak DD), stay latched even on price rebounds
+            if self._halted or self._peak_halted:
+                self._halted = True
                 if state_dirty:
                     self._save_loss_state()
                 return True
@@ -985,6 +1036,7 @@ class RiskManager:
                     )
                     log.error(f"[CIRCUIT BREAKER] {self._last_halt_reason}. HALTING.")
                     self._halted = True
+                    self._peak_halted = True
                     self._save_loss_state()
                     return True
 
@@ -996,6 +1048,10 @@ class RiskManager:
     @property
     def peak_balance(self) -> Optional[float]:
         return self._peak_balance
+
+    @property
+    def peak_halted(self) -> bool:
+        return bool(self._peak_halted)
 
     @property
     def last_halt_reason(self) -> str:
@@ -1061,11 +1117,39 @@ class RiskManager:
                     pass
 
     def _save_positions(self) -> bool:
-        # F-30: Thread-safe atomic write — write to per-thread tmp then rename
+        # F-30: Thread-safe atomic write under lock with safe details snapshot to prevent asdict race
         try:
-            fn = getattr(self.cfg, 'POSITIONS_FILE', 'positions.json')
-            data = {k: asdict(v) for k, v in self._positions.items()}
-            return self._atomic_write_json(fn, data, indent=2)
+            with self._lock:
+                fn = getattr(self.cfg, 'POSITIONS_FILE', 'positions.json')
+                data = {}
+                for k, v in list(self._positions.items()):
+                    # Snapshot pos.details safely before serialization (guards against external mutation races)
+                    for attempt in range(3):
+                        try:
+                            snap = Position(
+                                symbol=v.symbol,
+                                entry_price=v.entry_price,
+                                quantity=v.quantity,
+                                stop_loss=v.stop_loss,
+                                take_profit=v.take_profit,
+                                trailing=v.trailing,
+                                trailing_offset=v.trailing_offset,
+                                highest_price=v.highest_price,
+                                lowest_price=v.lowest_price,
+                                kind=v.kind,
+                                open_time=v.open_time,
+                                entry_reason=v.entry_reason,
+                                entry_score=v.entry_score,
+                                min_be_price=v.min_be_price,
+                                details=dict(v.details or {}),
+                                side=v.side,
+                            )
+                            data[k] = asdict(snap)
+                            break
+                        except RuntimeError:
+                            if attempt == 2:
+                                raise
+                return self._atomic_write_json(fn, data, indent=2)
         except Exception as e:
             log.error(f"Failed to save positions: {e}")
             return False
@@ -1082,7 +1166,7 @@ class RiskManager:
             log.error(f"Failed to load positions: {e}")
 
     def _save_loss_state(self) -> bool:
-        # F-19: Persist daily start balance, peak equity, halt latch, and date. F-30: Thread-safe atomic write.
+        # F-19: Persist daily start balance, peak equity, halt latch, peak_halted latch, and date. F-30: Atomic write.
         try:
             loss_fn = getattr(self.cfg, 'LOSS_STATE_FILE', 'loss_state.json')
             data = {
@@ -1091,7 +1175,8 @@ class RiskManager:
                 'daily_start_bal': self._daily_start_bal,
                 'peak_bal': self._peak_balance,
                 'today': str(self._today),
-                'halted': bool(self._halted),
+                'halted': bool(self._halted or self._peak_halted),
+                'peak_halted': bool(self._peak_halted),
                 'halt_reason': str(self._last_halt_reason or ''),
                 'applied_fill_ids': list(self._applied_loss_fill_ids[-200:]),
             }
@@ -1113,14 +1198,26 @@ class RiskManager:
                     peak_bal = data.get('peak_bal')
                     if peak_bal is not None and float(peak_bal) > 0:
                         self._peak_balance = float(peak_bal)
-                    # F-19: Restore daily start balance and same-day halt latch if still same UTC day
+                    saved_halted = bool(data.get('halted', False))
+                    saved_reason = str(data.get('halt_reason', '') or '')
+                    saved_peak_halted = bool(
+                        data.get('peak_halted', False)
+                        or (saved_halted and 'peak equity drawdown' in saved_reason.lower())
+                    )
+                    # F-19: Restore daily start balance and same-day halt latch if still same UTC day;
+                    # ALWAYS restore peak_halted latch across UTC rollovers & restarts until --reset-breaker!
                     saved_today = data.get('today', '')
                     utc_today = datetime.now(timezone.utc).date()
                     if saved_today == str(utc_today):
                         self._daily_start_bal = data.get('daily_start_bal')
                         self._today = utc_today
-                        self._halted = bool(data.get('halted', False))
-                        self._last_halt_reason = str(data.get('halt_reason', '') or '')
+                        self._halted = saved_halted or saved_peak_halted
+                        self._peak_halted = saved_peak_halted
+                        self._last_halt_reason = saved_reason
+                    elif saved_peak_halted:
+                        self._halted = True
+                        self._peak_halted = True
+                        self._last_halt_reason = saved_reason or 'Peak equity drawdown limit reached'
         except Exception as e:
             log.error(f"Failed to load loss state: {e}")
 
