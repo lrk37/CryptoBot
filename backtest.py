@@ -345,16 +345,25 @@ class StrategyBacktester:
             and isinstance(btc_df.index, pd.DatetimeIndex)
             and not btc_df.empty
         ):
-            fut_reg_tf = str(getattr(cfg, 'FUTURES_BTC_REGIME_INTERVAL', '4h') or '4h')
-            fut_reg_ema = int(getattr(cfg, 'FUTURES_BTC_REGIME_EMA_PERIOD', 180) or 180)
+            reg_tf = (
+                str(getattr(cfg, 'FUTURES_BTC_REGIME_INTERVAL', '4h') or '4h')
+                if self.is_futures else str(getattr(cfg, 'BTC_REGIME_INTERVAL', '4h') or '4h')
+            )
+            reg_ema = (
+                int(getattr(cfg, 'FUTURES_BTC_REGIME_EMA_PERIOD', 180) or 180)
+                if self.is_futures else int(getattr(cfg, 'BTC_REGIME_EMA_PERIOD', 180) or 180)
+            )
             used_4h_reg = False
-            if self.is_futures and fut_reg_tf == '4h':
+            if reg_tf == '4h':
                 btc_4h = btc_df.resample('4h').agg({'close': 'last'}).dropna()
-                if len(btc_4h) >= fut_reg_ema:
-                    btc_ema4 = btc_4h['close'].ewm(span=fut_reg_ema, adjust=False).mean()
+                if len(btc_4h) >= reg_ema:
+                    btc_ema4 = btc_4h['close'].ewm(span=reg_ema, adjust=False).mean()
                     btc_bull_4h = (btc_4h['close'] >= btc_ema4).copy()
                     btc_bull_4h.index = btc_bull_4h.index + pd.Timedelta(hours=4)
                     btc_bull_aligned = btc_bull_4h.reindex(df.index, method='ffill').fillna(False).astype(bool)
+                    used_4h_reg = True
+                elif not self.is_futures:
+                    btc_bull_aligned = pd.Series(False, index=df.index, dtype=bool)
                     used_4h_reg = True
             if not used_4h_reg:
                 btc_1h = btc_df.resample('1h').agg({'close': 'last'}).dropna()
@@ -846,12 +855,18 @@ class StrategyBacktester:
                         c4_v = float(r4['close'])
                         min_fc = float(getattr(cfg, 'CTA_MIN_FORECAST', 0.85) or 0.85)
                         min_cta_atr = float(getattr(cfg, 'CTA_MIN_ATR_PCT', 1.15) or 0.4)
-                        majors = set(getattr(cfg, 'CTA_SPOT_MAJORS', ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'LINKUSDT', 'SUIUSDT', 'AVAXUSDT', 'ADAUSDT']))
+                        majors = set(getattr(cfg, 'CTA_SPOT_MAJORS', [
+                            'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'DOGEUSDT',
+                            'ADAUSDT', 'AVAXUSDT', 'LINKUSDT', 'AAVEUSDT', 'LTCUSDT', 'DOTUSDT',
+                            'NEARUSDT', 'ATOMUSDT', 'APTUSDT', 'SUIUSDT', 'ARBUSDT',
+                            'BCHUSDT', 'UNIUSDT', 'TRXUSDT', 'ETCUSDT', 'FILUSDT', 'OPUSDT',
+                            'INJUSDT', 'FETUSDT', 'HBARUSDT',
+                        ]))
                         fut_majors = set(getattr(cfg, 'CTA_FUTURES_MAJORS', []) or [])
                         spot_ok = self.is_futures or (not getattr(cfg, 'CTA_SPOT_MAJORS_ONLY', True)) or (symbol in majors)
                         fut_ok = (not self.is_futures) or (not getattr(cfg, 'CTA_FUTURES_MAJORS_ONLY', True)) or (not fut_majors) or (symbol in fut_majors)
                         if fut_ok and not np.isnan(fc4) and not np.isnan(atr4_v) and atr4_v > 0 and c4_v > 0 and (atr4_v / c4_v * 100.0) >= min_cta_atr and not np.isnan(r4['hi_chan']):
-                            req_tbr = self.is_futures and bool(getattr(cfg, 'CTA_REQUIRE_TAKER_BUY_CONFIRM', False)) and ('tbr4' in df_4h_cta.columns)
+                            req_tbr = bool(getattr(cfg, 'CTA_REQUIRE_TAKER_BUY_CONFIRM', False)) and ('tbr4' in df_4h_cta.columns)
                             tbr_v = float(r4['tbr4']) if req_tbr else 0.5
                             if spot_ok and (not self.is_futures or self.direction in ('long_only', 'both')):
                                 if (btc_bull_aligned is None or is_btc_bull) and fc4 >= min_fc and c4_v > float(r4['hi_chan']) and c4_v > float(r4['ema200']) and ((not req_tbr) or tbr_v >= 0.50):

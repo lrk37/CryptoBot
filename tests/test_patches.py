@@ -926,6 +926,7 @@ class TestBotMonitor(InTempDir):
             "get_order": fake_get_order,
             "cancel_order": failing_cancel,
         })
+        cfg.MAX_OPEN_TRADES = 1  # Explicitly test single-slot pending-buy scan guard
         res = ScanResult(
             symbol="BBBUSDT", score=85.0, raw_score=80.0, pump_penalty=0.0,
             ema_score=25.0, rsi_score=25.0, vol_score=25.0, breakout_score=5.0, ob_score=5.0,
@@ -1864,19 +1865,22 @@ class TestAccountingAndPortfolio(unittest.TestCase):
         btc_bull = make_btc("bull")
         btc_bear = make_btc("bear")
 
-        bt_bull = StrategyBacktester(initial_capital=1000, trade_size_usdt=100, min_score=75)
-        bt_bull.run("AVAXUSDT", alt_tier2, interval="15m", btc_df=btc_bull)
-        self.assertGreater(len(bt_bull.trades), 0)
+        import unittest.mock
+        with unittest.mock.patch.object(real_cfg, "BTC_REGIME_INTERVAL", "1h"), \
+             unittest.mock.patch.object(real_cfg, "BTC_REGIME_EMA_PERIOD", 200):
+            bt_bull = StrategyBacktester(initial_capital=1000, trade_size_usdt=100, min_score=75)
+            bt_bull.run("AVAXUSDT", alt_tier2, interval="15m", btc_df=btc_bull)
+            self.assertGreater(len(bt_bull.trades), 0)
 
-        bt_bear_t2 = StrategyBacktester(initial_capital=1000, trade_size_usdt=100, min_score=75)
-        bt_bear_t2.run("AVAXUSDT", alt_tier2, interval="15m", btc_df=btc_bear)
-        self.assertEqual(len(bt_bear_t2.trades), 0)
+            bt_bear_t2 = StrategyBacktester(initial_capital=1000, trade_size_usdt=100, min_score=75)
+            bt_bear_t2.run("AVAXUSDT", alt_tier2, interval="15m", btc_df=btc_bear)
+            self.assertEqual(len(bt_bear_t2.trades), 0)
 
-        # Tier-1 extreme capitulation: ~5.0% drop (>3.2% below EMA21, RSI <= 20, vol >= 2.0x) -> score=85
-        alt_tier1 = make_alt(drop_pct_from_top=5.0, vol_spike=50.0)
-        bt_bear_t1 = StrategyBacktester(initial_capital=1000, trade_size_usdt=100, min_score=75)
-        bt_bear_t1.run("AVAXUSDT", alt_tier1, interval="15m", btc_df=btc_bear)
-        self.assertGreater(len(bt_bear_t1.trades), 0)
+            # Tier-1 extreme capitulation: ~5.0% drop (>3.2% below EMA21, RSI <= 20, vol >= 2.0x) -> score=85
+            alt_tier1 = make_alt(drop_pct_from_top=5.0, vol_spike=50.0)
+            bt_bear_t1 = StrategyBacktester(initial_capital=1000, trade_size_usdt=100, min_score=75)
+            bt_bear_t1.run("AVAXUSDT", alt_tier1, interval="15m", btc_df=btc_bear)
+            self.assertGreater(len(bt_bear_t1.trades), 0)
 
 
 class TestHardeningRegressionSuite(InTempDir):
@@ -2610,6 +2614,7 @@ class TestHardeningRegressionSuite(InTempDir):
         sc = MarketScanner(conn, make_cfg(
             SCANNER_INTERVAL="15m", ENABLE_DUAL_TIMEFRAME=True, MAX_SIGNAL_AGE_SEC=480,
             ONE_HOUR_ONLY_SYMBOLS=["BTCUSDT"], MIN_SCORE_TO_TRADE=75,
+            SPOT_ENABLE_CAPITULATION_LONG=True,
         ))
         sc._analyze_symbol_tf = lambda sym, tf: tf_calls.append((sym, tf)) or None
         sc._last_tickers_24h = {"ZECUSDT": {"priceChangePercent": "3.2"}}  # green +3.2% coin
@@ -3093,6 +3098,7 @@ class TestHardeningRegressionSuite(InTempDir):
             USE_LIMIT_MAKER_ENTRY=True,
             LIMIT_MAKER_WAIT_SEC=1.0,
             MAX_TRADE_USDT=30.0,
+            USE_RISK_BASED_SIZING=False,
             ROUND_TRIP_FEE_PCT=0.10,
             LOSS_STATE_FILE=os.path.join(self.tmp, "loss_state_futures.json"),
             SCANNER_STATE_FILE=os.path.join(self.tmp, "scanner_state_futures.json"),
@@ -3434,6 +3440,7 @@ class TestHardeningRegressionSuite(InTempDir):
             POSITIONS_FILE=os.path.join(self.tmp, "p_cta.json"),
             TRADE_LOG_FILE=os.path.join(self.tmp, "t_cta.json"),
             LOSS_STATE_FILE=os.path.join(self.tmp, "l_cta.json"),
+            CTA_CHANDELIER_ATR_MULT=3.5,
         ))
         p_cta = rm_cta.open_position("SOLUSDT", 100.0, 1.0, kind="cta_trend", atr_value=2.0, details={"atr": 2.0})
         init_sl = p_cta.stop_loss
@@ -4793,7 +4800,7 @@ class TestHardeningRegressionSuite(InTempDir):
         cfg_fut = _load_cfg_mode("futures")
         cfg_spot = _load_cfg_mode("spot")
 
-        # 1. Futures Option A defaults vs Spot defaults preserved
+        # 1. Both Futures Option A and Spot Option S-A default to 3.5x init SL / 2.8x trail / 60% TP / fc8
         self.assertAlmostEqual(cfg_fut.CTA_INITIAL_SL_ATR_MULT, 3.5)
         self.assertAlmostEqual(cfg_fut.CTA_CHANDELIER_ATR_MULT, 2.8)
         self.assertAlmostEqual(cfg_fut.CTA_MAX_TP_PCT, 60.0)
@@ -4801,10 +4808,17 @@ class TestHardeningRegressionSuite(InTempDir):
         self.assertEqual(cta_ewma_speeds(cfg_fut), ((8, 32, 0.35), (16, 64, 0.35), (32, 128, 0.30)))
 
         self.assertAlmostEqual(cfg_spot.CTA_INITIAL_SL_ATR_MULT, 3.5)
-        self.assertAlmostEqual(cfg_spot.CTA_CHANDELIER_ATR_MULT, 3.5)
-        self.assertAlmostEqual(cfg_spot.CTA_MAX_TP_PCT, 35.0)
-        self.assertEqual(cfg_spot.CTA_EWMA_FAST_SPAN, 12)
-        self.assertEqual(cta_ewma_speeds(cfg_spot), ((12, 48, 0.35), (24, 96, 0.35), (48, 192, 0.30)))
+        self.assertAlmostEqual(cfg_spot.CTA_CHANDELIER_ATR_MULT, 2.8)
+        self.assertAlmostEqual(cfg_spot.CTA_MAX_TP_PCT, 60.0)
+        self.assertEqual(cfg_spot.CTA_EWMA_FAST_SPAN, 8)
+        self.assertEqual(cta_ewma_speeds(cfg_spot), ((8, 32, 0.35), (16, 64, 0.35), (32, 128, 0.30)))
+
+        # Legacy fc12 / 3.5x / 35% override still honored explicitly when configured
+        cfg_legacy = types.SimpleNamespace(**vars(cfg_spot))
+        cfg_legacy.CTA_CHANDELIER_ATR_MULT = 3.5
+        cfg_legacy.CTA_MAX_TP_PCT = 35.0
+        cfg_legacy.CTA_EWMA_FAST_SPAN = 12
+        self.assertEqual(cta_ewma_speeds(cfg_legacy), ((12, 48, 0.35), (24, 96, 0.35), (48, 192, 0.30)))
 
         # Unchanged CTA parameters verified against alpha_lab_families12.py
         self.assertEqual(cfg_fut.CTA_DONCHIAN_BARS, 120)
@@ -4821,7 +4835,7 @@ class TestHardeningRegressionSuite(InTempDir):
         # Fallback when only CTA_EWMA_FAST_SPAN is overridden in a namespace
         self.assertEqual(cta_ewma_speeds(make_cfg(CTA_EWMA_FAST_SPAN=8)), ((8, 32, 0.35), (16, 64, 0.35), (32, 128, 0.30)))
 
-        # 2. Initial SL (3.5x ATR) vs hard TP (60% / 35%) parity on LONG and SHORT
+        # 2. Initial SL (3.5x ATR) vs hard TP (60% Option A/S-A; 35% explicit legacy) parity on LONG and SHORT
         sl_fl, tp_fl, tr_fl, _ = compute_stops(cfg_fut, "cta_trend", 100.0, atr_value=2.0, side="LONG")
         self.assertAlmostEqual(sl_fl, 93.0, places=4)    # 100 - 3.5 * 2.0
         self.assertAlmostEqual(tp_fl, 160.0, places=4)   # 100 * (1 + 0.60)
@@ -4834,9 +4848,13 @@ class TestHardeningRegressionSuite(InTempDir):
 
         sl_sp, tp_sp, _, _ = compute_stops(cfg_spot, "cta_trend", 100.0, atr_value=2.0, side="LONG")
         self.assertAlmostEqual(sl_sp, 93.0, places=4)
-        self.assertAlmostEqual(tp_sp, 135.0, places=4)   # Spot stays 35%
+        self.assertAlmostEqual(tp_sp, 160.0, places=4)   # Spot Option S-A uses 60% right-tail TP
 
-        # 3. Rolling Chandelier trail uses 2.8x ATR on Futures and 3.5x ATR on Spot (LONG & SHORT)
+        sl_lg, tp_lg, _, _ = compute_stops(cfg_legacy, "cta_trend", 100.0, atr_value=2.0, side="LONG")
+        self.assertAlmostEqual(sl_lg, 93.0, places=4)
+        self.assertAlmostEqual(tp_lg, 135.0, places=4)
+
+        # 3. Rolling Chandelier trail uses 2.8x ATR on both Futures Option A & Spot Option S-A (3.5x on explicit legacy override)
         def _mk_rm(c_obj, tag):
             for k, v in {
                 "POSITIONS_FILE": os.path.join(self.tmp, f"p_{tag}.json"),
@@ -4863,7 +4881,12 @@ class TestHardeningRegressionSuite(InTempDir):
         rm_sp = _mk_rm(cfg_spot, "oa_sp")
         p_sp = rm_sp.open_position("SOLUSDT", 100.0, 1.0, kind="cta_trend", atr_value=2.0, side="LONG", details={"atr": 2.0})
         self.assertEqual(rm_sp.evaluate(p_sp, 110.0), "HOLD")
-        self.assertAlmostEqual(p_sp.stop_loss, 103.0, places=4)  # 110 - 3.5 * 2.0
+        self.assertAlmostEqual(p_sp.stop_loss, 104.4, places=4)  # 110 - 2.8 * 2.0
+
+        rm_lg = _mk_rm(cfg_legacy, "oa_lg")
+        p_lg = rm_lg.open_position("SOLUSDT", 100.0, 1.0, kind="cta_trend", atr_value=2.0, side="LONG", details={"atr": 2.0})
+        self.assertEqual(rm_lg.evaluate(p_lg, 110.0), "HOLD")
+        self.assertAlmostEqual(p_lg.stop_loss, 103.0, places=4)  # 110 - 3.5 * 2.0
 
         # 4. Exact fc8 vs fc12 forecast parity across scanner._analyze_cta_trend_4h, risk_manager._cta_trend_flipped, and backtest
         n = 260
@@ -4902,9 +4925,17 @@ class TestHardeningRegressionSuite(InTempDir):
 
         cfg_spot.ENABLE_CTA_TREND_ENGINE = True
         cfg_spot.CTA_SPOT_MAJORS_ONLY = True
+        cfg_spot.ENABLE_RS30_RANKING = False
         res_spot = MarketScanner(ex_fc, cfg_spot)._analyze_cta_trend_4h("SOLUSDT", is_futures=False, direction="long_only")
         self.assertIsNotNone(res_spot)
-        self.assertAlmostEqual(res_spot.breakout_atr_ratio, abs(expected_fc12), places=3)
+        self.assertAlmostEqual(res_spot.breakout_atr_ratio, abs(expected_fc8), places=3)
+
+        cfg_legacy.ENABLE_CTA_TREND_ENGINE = True
+        cfg_legacy.CTA_SPOT_MAJORS_ONLY = True
+        cfg_legacy.ENABLE_RS30_RANKING = False
+        res_leg = MarketScanner(ex_fc, cfg_legacy)._analyze_cta_trend_4h("SOLUSDT", is_futures=False, direction="long_only")
+        self.assertIsNotNone(res_leg)
+        self.assertAlmostEqual(res_leg.breakout_atr_ratio, abs(expected_fc12), places=3)
 
         # risk_manager._cta_trend_flipped distinguishes fc8 vs fc12 on a freshly turned series
         rev_c = np.concatenate([np.full(140, 100.0), np.linspace(100.0, 140.0, 70), np.linspace(140.0, 112.0, 40), [111.5]])
@@ -4914,6 +4945,7 @@ class TestHardeningRegressionSuite(InTempDir):
         }, index=pd.date_range("2026-06-01", periods=len(rev_c), freq="4h", tz="UTC"))
         rm_fl.set_exchange(types.SimpleNamespace(get_candles=lambda *a, **k: df_rev))
         rm_sp.set_exchange(types.SimpleNamespace(get_candles=lambda *a, **k: df_rev))
+        rm_lg.set_exchange(types.SimpleNamespace(get_candles=lambda *a, **k: df_rev))
         cr = df_rev.iloc[:-1]["close"]
         hr, lr = df_rev.iloc[:-1]["high"], df_rev.iloc[:-1]["low"]
         trr = pd.concat([hr - lr, (hr - cr.shift()).abs(), (lr - cr.shift()).abs()], axis=1).max(axis=1)
@@ -4921,7 +4953,8 @@ class TestHardeningRegressionSuite(InTempDir):
         rev_fc8 = float(sum(w * (cr.ewm(span=f, adjust=False).mean() - cr.ewm(span=s, adjust=False).mean()) / atrr for f, s, w in ((8, 32, 0.35), (16, 64, 0.35), (32, 128, 0.30))).iloc[-1])
         rev_fc12 = float(sum(w * (cr.ewm(span=f, adjust=False).mean() - cr.ewm(span=s, adjust=False).mean()) / atrr for f, s, w in ((12, 48, 0.35), (24, 96, 0.35), (48, 192, 0.30))).iloc[-1])
         self.assertEqual(rm_fl._cta_trend_flipped("SOLUSDT", is_short=False, interval="4h"), rev_fc8 < -0.15)
-        self.assertEqual(rm_sp._cta_trend_flipped("SOLUSDT", is_short=False, interval="4h"), rev_fc12 < -0.15)
+        self.assertEqual(rm_sp._cta_trend_flipped("SOLUSDT", is_short=False, interval="4h"), rev_fc8 < -0.15)
+        self.assertEqual(rm_lg._cta_trend_flipped("SOLUSDT", is_short=False, interval="4h"), rev_fc12 < -0.15)
 
         # Backtester runs end-to-end under Futures Option A config with Gate 0 exact accounting parity
         with unittest.mock.patch.object(bt_mod, "cfg", cfg_fut):

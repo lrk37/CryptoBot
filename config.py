@@ -5,15 +5,15 @@
   ⚠️  WARNING: Crypto trading carries significant risk.
       Start on TESTNET. Only risk what you can afford to lose.
 =============================================================
-  STRATEGY: Dual-Timeframe Capitulation Mean-Reversion
-  - Smart Dual-Timeframe: 1h for Mega-Caps (BTC, ETH, SOL, XRP),
-    15m + 1h fallback for agile altcoins
-  - Smart BTC Regime Gate (1h EMA200): blocks weak dips in
-    bearish regimes while allowing Extreme Capitulation (Score >= 80)
-  - $10M 24h volume floor & spread/orderbook depth filters
-  - Dynamic 3-Stage Exit: ATR Catastrophe Stop -> Break-Even
-    Lock (+2.2%) -> 0.7% Trailing Stop & EMA21 Reversion Exit
-  - 6% daily circuit breaker & consecutive loss protection
+  STRATEGY: Option S-A (4h CTA+ Trend Rider) on Spot & Futures
+  - Spot (1x Long-Only, T3): 4h Multi-Speed CTA+ Trend (fc8, 3.5x init SL /
+    2.8x rolling Chandelier, 60% right-tail TP, RS30, TBR >= 0.50) across
+    25 verified majors (excl. BNBUSDT to protect the 0.075% BNB fee reserve),
+    4h BTC EMA180 regime gate, 3 slots, 2.5%/3.5% A+ risk sizing, 7.5% open
+    risk cap, 35.0% peak DD kill-switch, Maker exits, 1h Capitulation OFF
+  - USD-M Futures (3x/5x A+ Isolated): 4h CTA+ LONG/SHORT across 26 majors
+    + 1h Funding-Squeeze LONG, 1.8%/2.5% risk, 5.5% open risk cap, 32.0% DD
+  - 6% daily circuit breaker & 4h consecutive loss protection
 =============================================================
 """
 import os
@@ -75,37 +75,44 @@ FUTURES_SHORT_MAX_24H_PUMP_PCT = float(os.getenv('FUTURES_SHORT_MAX_24H_PUMP_PCT
 # disable both on Futures by default so capital focuses strictly on the 3 proven engines (4h CTA LONG/SHORT + 1h FS LONG).
 FUTURES_ENABLE_CAPITULATION_LONG = os.getenv('FUTURES_ENABLE_CAPITULATION_LONG', 'False').lower() in ('true', '1', 't')
 FUTURES_ENABLE_CLIMAX_SHORT = os.getenv('FUTURES_ENABLE_CLIMAX_SHORT', 'False').lower() in ('true', '1', 't')
-# Spot 15m/1h Capitulation toggle (default True for backward compatibility; set False to focus Spot strictly on 4h CTA Trend)
-SPOT_ENABLE_CAPITULATION_LONG = os.getenv('SPOT_ENABLE_CAPITULATION_LONG', 'True').lower() in ('true', '1', 't')
+# Spot 15m/1h Capitulation toggle (Option S-A default: False — disables -88% 0/6-green-year 1h Capitulation drag on Spot)
+SPOT_ENABLE_CAPITULATION_LONG = os.getenv('SPOT_ENABLE_CAPITULATION_LONG', 'False').lower() in ('true', '1', 't')
 
 # --- 1c. 4h Multi-Speed CTA Trend Rider Engine (Spot Bull Breakouts + Futures Bull/Bear Trends) ---
 ENABLE_CTA_TREND_ENGINE = os.getenv('ENABLE_CTA_TREND_ENGINE', 'True').lower() in ('true', '1', 't')
 CTA_TREND_INTERVAL = os.getenv('CTA_TREND_INTERVAL', '4h').strip()
 CTA_DONCHIAN_BARS = int(os.getenv('CTA_DONCHIAN_BARS', '120'))  # 20 days on 4h candles
-# Option A (F1_CTA+_T2.8_TP60_fc8) on Futures: initial SL stays 3.5x ATR (cta_sl_atr=3.5), rolling Chandelier tightens to 2.8x,
-# right-tail TP expands to 60%, and 3-speed 4h EWMA shifts to 8/32, 16/64, 32/128. Spot defaults stay 3.5 / 35% / 12-48.
+# Option A / Option S-A (F1_CTA+_T2.8_TP60_fc8) on BOTH Spot & Futures:
+# initial SL stays 3.5x ATR, rolling Chandelier tightens to 2.8x, right-tail TP expands to 60%,
+# and 3-speed 4h EWMA uses 8/32, 16/64, 32/128.
 CTA_INITIAL_SL_ATR_MULT = float(os.getenv('CTA_INITIAL_SL_ATR_MULT', '3.5'))
-CTA_CHANDELIER_ATR_MULT = float(os.getenv('CTA_CHANDELIER_ATR_MULT', '2.8' if IS_FUTURES else '3.5'))
-CTA_EWMA_FAST_SPAN = max(2, int(os.getenv('CTA_EWMA_FAST_SPAN', '8' if IS_FUTURES else '12')))  # 3-speed 4h EWMA: (f,4f,0.35),(2f,8f,0.35),(4f,16f,0.30) -> Futures 8/32,16/64,32/128; Spot 12/48,24/96,48/192
+CTA_CHANDELIER_ATR_MULT = float(os.getenv('CTA_CHANDELIER_ATR_MULT', '2.8'))
+CTA_EWMA_FAST_SPAN = max(2, int(os.getenv('CTA_EWMA_FAST_SPAN', '8')))  # 3-speed 4h EWMA: (f,4f,0.35),(2f,8f,0.35),(4f,16f,0.30) -> 8/32, 16/64, 32/128
 CTA_MIN_FORECAST = float(os.getenv('CTA_MIN_FORECAST', '0.85'))
 CTA_MIN_ATR_PCT = float(os.getenv('CTA_MIN_ATR_PCT', '1.15'))  # Skip sleepy low-ATR 4h charts (<1.15% ATR/price)
 CTA_MAX_STOP_LOSS_PCT = float(os.getenv('CTA_MAX_STOP_LOSS_PCT', '12.0'))
-CTA_MAX_TP_PCT = float(os.getenv('CTA_MAX_TP_PCT', '60.0' if IS_FUTURES else '35.0'))
+CTA_MAX_TP_PCT = float(os.getenv('CTA_MAX_TP_PCT', '60.0'))
 CTA_RISK_PER_TRADE_PCT = float(os.getenv('CTA_RISK_PER_TRADE_PCT', '1.8' if IS_FUTURES else '2.5'))
 CTA_APLUS_RISK_PCT = float(os.getenv('CTA_APLUS_RISK_PCT', '2.5' if IS_FUTURES else '3.5'))
 SCANNER_APLUS_RISK_PCT = float(os.getenv('SCANNER_APLUS_RISK_PCT', '2.0' if IS_FUTURES else '2.5'))
-CTA_REQUIRE_TAKER_BUY_CONFIRM = os.getenv('CTA_REQUIRE_TAKER_BUY_CONFIRM', 'True' if IS_FUTURES else 'False').lower() in ('true', '1', 't')
-ENABLE_RS30_RANKING = os.getenv('ENABLE_RS30_RANKING', 'True' if IS_FUTURES else 'False').lower() in ('true', '1', 't')
+CTA_REQUIRE_TAKER_BUY_CONFIRM = os.getenv('CTA_REQUIRE_TAKER_BUY_CONFIRM', 'True').lower() in ('true', '1', 't')
+ENABLE_RS30_RANKING = os.getenv('ENABLE_RS30_RANKING', 'True').lower() in ('true', '1', 't')
 CTA_BREAK_EVEN_TRIGGER_PCT = float(os.getenv('CTA_BREAK_EVEN_TRIGGER_PCT', '3.2'))
 CTA_MIN_BREAK_EVEN_PCT = float(os.getenv('CTA_MIN_BREAK_EVEN_PCT', '2.0'))
 CTA_ADAPTIVE_BE_ATR_MULT = float(os.getenv('CTA_ADAPTIVE_BE_ATR_MULT', '1.8'))  # ATR-adaptive BE: min(3.2%, max(2.0%, 1.8x 4h ATR%))
 CTA_STAGNATION_HOURS = float(os.getenv('CTA_STAGNATION_HOURS', '20.0'))
 CTA_STAGNATION_MAX_MFE_PCT = float(os.getenv('CTA_STAGNATION_MAX_MFE_PCT', '1.8'))
 CTA_STAGNATION_LOSS_PCT = float(os.getenv('CTA_STAGNATION_LOSS_PCT', '1.5'))
+# Spot CTA universe expanded to 25 verified Tier-1 majors (= CTA_FUTURES_MAJORS minus 'BNBUSDT';
+# 'BNBUSDT' stays strictly blacklisted on Spot in SNIPE_BLACKLIST to protect the 0.075% BNB fee reserve).
+# 6Y 1x Spot Option S-A (T3): +343.5% STD / +384.5% BNB / +429.1% MAKER, 29.3-30.8% MaxDD, Sharpe 0.97-1.06, 6/6 green years.
 CTA_SPOT_MAJORS_ONLY = os.getenv('CTA_SPOT_MAJORS_ONLY', 'True').lower() in ('true', '1', 't')
 CTA_SPOT_MAJORS = [
-    'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT',
-    'LINKUSDT', 'SUIUSDT', 'AVAXUSDT', 'ADAUSDT',
+    'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'DOGEUSDT',
+    'ADAUSDT', 'AVAXUSDT', 'LINKUSDT', 'AAVEUSDT', 'LTCUSDT', 'DOTUSDT',
+    'NEARUSDT', 'ATOMUSDT', 'APTUSDT', 'SUIUSDT', 'ARBUSDT',
+    'BCHUSDT', 'UNIUSDT', 'TRXUSDT', 'ETCUSDT', 'FILUSDT', 'OPUSDT',
+    'INJUSDT', 'FETUSDT', 'HBARUSDT',
 ]
 # Futures CTA universe expanded to 26 ultra-liquid Tier-1 majors (6Y Data Lab: 2021-2026, 6/6 green years,
 # +367.8% / 28.5% MaxDD / Sharpe 0.97 on $58.85 with RS30 + TBR + 3 slots + Maker exits).
@@ -165,8 +172,8 @@ FUTURES_OI_FLUSH_PCT = float(os.getenv('FUTURES_OI_FLUSH_PCT', '-1.5'))
 
 # --- 3. BTC Market Regime & Confirmation Gate ---
 ENABLE_BTC_REGIME_FILTER = True
-BTC_REGIME_EMA_PERIOD = 200
-BTC_REGIME_INTERVAL = '1h'
+BTC_REGIME_EMA_PERIOD = int(os.getenv('BTC_REGIME_EMA_PERIOD', '180'))
+BTC_REGIME_INTERVAL = os.getenv('BTC_REGIME_INTERVAL', '4h').strip()
 BTC_REGIME_CACHE_SEC = 300
 ENABLE_HIGH_SCORE_OVERRIDE = True
 HIGH_SCORE_THRESHOLD = 85
@@ -174,15 +181,15 @@ REQUIRE_CONFIRMATION = False
 
 # --- 4. Position Sizing & Order Execution ---
 SCANNER_TRADE_PCT = float(os.getenv('SCANNER_TRADE_PCT', '99'))
-MAX_TRADE_USDT = float(os.getenv('MAX_TRADE_USDT', '20'))  # Set 0 in .env to scale dynamically with USDT balance
+MAX_TRADE_USDT = float(os.getenv('MAX_TRADE_USDT', '20' if IS_FUTURES else '0'))  # Spot default 0 scales dynamically with equity via risk sizing; Futures default unchanged
 MIN_NOTIONAL_USDT = float(os.getenv('MIN_NOTIONAL_USDT', '11'))
-USE_RISK_BASED_SIZING = os.getenv('USE_RISK_BASED_SIZING', 'True' if IS_FUTURES else 'False').lower() in ('true', '1', 't')
+USE_RISK_BASED_SIZING = os.getenv('USE_RISK_BASED_SIZING', 'True').lower() in ('true', '1', 't')
 MAX_RISK_PER_TRADE_PCT = float(os.getenv('MAX_RISK_PER_TRADE_PCT', '1.5' if IS_FUTURES else '2.5'))
 RISK_SIZING_COST_BUFFER_PCT = float(os.getenv('RISK_SIZING_COST_BUFFER_PCT', '0.40' if IS_FUTURES else '0.30'))
 USE_QUOTE_ORDER_QTY = True
 USE_LIMIT_MAKER_ENTRY = os.getenv('USE_LIMIT_MAKER_ENTRY', 'True').lower() in ('true', '1', 't')
 LIMIT_MAKER_WAIT_SEC = float(os.getenv('LIMIT_MAKER_WAIT_SEC', '6.0'))
-USE_MAKER_NONURGENT_EXITS = os.getenv('USE_MAKER_NONURGENT_EXITS', 'True' if IS_FUTURES else 'False').lower() in ('true', '1', 't')
+USE_MAKER_NONURGENT_EXITS = os.getenv('USE_MAKER_NONURGENT_EXITS', 'True').lower() in ('true', '1', 't')
 MAKER_EXIT_WAIT_SEC = float(os.getenv('MAKER_EXIT_WAIT_SEC', '5.0'))
 USE_EXCHANGE_OCO = True
 OCO_STOP_LIMIT_OFFSET_PCT = 0.8  # Place OCO stopLimitPrice 0.8% below stopPrice trigger
@@ -245,11 +252,11 @@ SNIPE_BLACKLIST = [
 
 # --- 7. Portfolio Risk & Circuit Breaker Limits ---
 MAX_DAILY_LOSS = float(os.getenv('MAX_DAILY_LOSS', '6'))
-MAX_TOTAL_DRAWDOWN_PCT = float(os.getenv('MAX_TOTAL_DRAWDOWN_PCT', '32.0' if IS_FUTURES else '12.0'))  # Aligned above 28.5% 6Y Futures MaxDD (12% on 1x Spot)
-MAX_TOTAL_OPEN_RISK_PCT = float(os.getenv('MAX_TOTAL_OPEN_RISK_PCT', '5.5' if IS_FUTURES else '6.0'))   # Aggregate stop-loss risk cap across all open slots (<= MAX_DAILY_LOSS)
-MAX_OPEN_TRADES = int(os.getenv('MAX_OPEN_TRADES', '3' if IS_FUTURES else '1'))
+MAX_TOTAL_DRAWDOWN_PCT = float(os.getenv('MAX_TOTAL_DRAWDOWN_PCT', '32.0' if IS_FUTURES else '35.0'))  # Aligned above 28.5% 6Y Futures MaxDD / 30.8% 6Y Spot T3 MaxDD (0 hist trips)
+MAX_TOTAL_OPEN_RISK_PCT = float(os.getenv('MAX_TOTAL_OPEN_RISK_PCT', '5.5' if IS_FUTURES else '7.5'))   # Aggregate stop-loss risk cap across all open slots (Futures: 5.5%; Spot T3: 7.5%)
+MAX_OPEN_TRADES = int(os.getenv('MAX_OPEN_TRADES', '3'))
 MAX_CONSECUTIVE_LOSSES = 2
-CONSECUTIVE_LOSS_COOLDOWN_SEC = int(os.getenv('CONSECUTIVE_LOSS_COOLDOWN_SEC', '14400' if IS_FUTURES else '1800'))
+CONSECUTIVE_LOSS_COOLDOWN_SEC = int(os.getenv('CONSECUTIVE_LOSS_COOLDOWN_SEC', '14400'))
 COOLDOWN_AFTER_SL_SEC = 43200
 SYMBOL_COOLDOWN_SEC = 3600
 POLL_INTERVAL = 30

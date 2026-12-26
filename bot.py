@@ -902,7 +902,7 @@ class ScannerEngine:
             used_lev = int(meta.get('leverage') or getattr(cfg, 'FUTURES_LEVERAGE', 2) or 2)
             side_label = f"{side} {used_lev}x" if self._is_futures() else "BUY"
             eng_lbl = (
-                "4h CTA Trend" if cand_type == 'cta_trend'
+                ("4h CTA Trend" if self._is_futures() else "4h CTA+ Trend") if cand_type == 'cta_trend'
                 else ("1h Funding-Squeeze" if cand_type == 'funding_squeeze' else "Sniper")
             )
             if meta.get('is_aplus'):
@@ -1093,7 +1093,7 @@ class ScannerEngine:
                 total_equity = bal
 
         if max_usdt <= 0:
-            if max_open > 1:
+            if max_open > 1 and (is_fut or not getattr(cfg, 'USE_RISK_BASED_SIZING', False)):
                 slot_budget = (total_equity * avail_cap_pct) / max_open
                 usdt_amount = min(bal * avail_cap_pct, slot_budget)
             else:
@@ -2404,27 +2404,61 @@ class ScannerEngine:
 
 def print_banner():
     is_fut = str(getattr(cfg, 'TRADING_MARKET', 'spot') or 'spot').lower() == 'futures'
-    lev = int(getattr(cfg, 'FUTURES_LEVERAGE', 2) or 2)
+    lev = int(getattr(cfg, 'FUTURES_LEVERAGE', 3) or 3)
     mtype = getattr(cfg, 'FUTURES_MARGIN_TYPE', 'ISOLATED')
     fdir = getattr(cfg, 'FUTURES_DIRECTION', 'both')
-    max_t = float(getattr(cfg, 'MAX_TRADE_USDT', 20.0) or 0.0)
+    max_t = float(getattr(cfg, 'MAX_TRADE_USDT', 20.0 if is_fut else 0.0) or 0.0)
     size_str = f"${max_t:.2f} USDT" if max_t > 0 else f"AUTO ({getattr(cfg, 'SCANNER_TRADE_PCT', 99)}% of USDT)"
     if is_fut and max_t > 0:
         size_str += f" margin (${max_t * lev:.2f} notional @ {lev}x)"
-    rbs_str = f"ON ({getattr(cfg, 'MAX_RISK_PER_TRADE_PCT', 2.5)}% max risk)" if getattr(cfg, 'USE_RISK_BASED_SIZING', False) else "OFF"
+    cta_on = bool(getattr(cfg, 'ENABLE_CTA_TREND_ENGINE', True))
+    fs_on = bool(is_fut and getattr(cfg, 'ENABLE_FUNDING_SQUEEZE_ENGINE', True))
+    cap_on = (
+        bool(getattr(cfg, 'FUTURES_ENABLE_CAPITULATION_LONG', False))
+        if is_fut else bool(getattr(cfg, 'SPOT_ENABLE_CAPITULATION_LONG', False))
+    )
+    sh_on = bool(is_fut and getattr(cfg, 'FUTURES_ENABLE_CLIMAX_SHORT', False))
+    eng_parts = []
+    if cta_on:
+        eng_parts.append("4h CTA Trend" if is_fut else "4h CTA+ Trend")
+    if fs_on:
+        eng_parts.append("1h FS-Long")
+    if cap_on or sh_on:
+        eng_parts.append("15m/1h Sniper")
+    engines_str = " + ".join(eng_parts) if eng_parts else "15m/1h Capitulation Sniper"
+    cta_r = float(getattr(cfg, 'CTA_RISK_PER_TRADE_PCT', 1.8 if is_fut else 2.5))
+    cta_ap = float(getattr(cfg, 'CTA_APLUS_RISK_PCT', 2.5 if is_fut else 3.5))
+    open_cap = float(getattr(cfg, 'MAX_TOTAL_OPEN_RISK_PCT', 5.5 if is_fut else 7.5))
+    max_dd = float(getattr(cfg, 'MAX_TOTAL_DRAWDOWN_PCT', 32.0 if is_fut else 35.0))
+    if getattr(cfg, 'USE_RISK_BASED_SIZING', True):
+        rbs_str = f"ON (CTA {cta_r:.1f}%/{cta_ap:.1f}% A+ | Open Cap {open_cap:.1f}%)"
+    else:
+        rbs_str = f"OFF (Open Cap {open_cap:.1f}%)"
     maker_lbl = "GTX Post-Only" if is_fut else "LIMIT_MAKER"
     lm_str = f"{maker_lbl} ({getattr(cfg, 'LIMIT_MAKER_WAIT_SEC', 6.0):.0f}s -> Market)" if getattr(cfg, 'USE_LIMIT_MAKER_ENTRY', False) else "MARKET"
-    title_mode = f"USD-M Futures ({lev}x {mtype} | {fdir})" if is_fut else "Spot (1x)"
+    exit_str = "Maker Chase -> Market" if getattr(cfg, 'USE_MAKER_NONURGENT_EXITS', True) else "Market"
+    btc_tf = getattr(cfg, 'FUTURES_BTC_REGIME_INTERVAL', '4h') if is_fut else getattr(cfg, 'BTC_REGIME_INTERVAL', '4h')
+    btc_ema = int(getattr(cfg, 'FUTURES_BTC_REGIME_EMA_PERIOD', 180) if is_fut else getattr(cfg, 'BTC_REGIME_EMA_PERIOD', 180))
+    title_mode = f"USD-M Futures ({lev}x {mtype} | {fdir})" if is_fut else "Spot (1x Long-Only)"
     log.info("==============================================================")
     log.info(f"  CRYPTOBOT - Automated {title_mode} Engine")
     log.info(f"  Market       : {getattr(cfg, 'TRADING_MARKET', 'spot').upper()} | Testnet: {getattr(cfg, 'USE_TESTNET', False)}")
+    log.info(f"  Engines      : {engines_str}")
     log.info(f"  Max Trade    : {size_str} | Risk-Sizing: {rbs_str}")
-    log.info(f"  Entry Mode   : {lm_str} | Max Open: {getattr(cfg, 'MAX_OPEN_TRADES', 1)}")
+    log.info(f"  Entry / Exit : {lm_str} / {exit_str} | Max Open: {getattr(cfg, 'MAX_OPEN_TRADES', 3)}")
     log.info(f"  Min 24h Vol  : ${float(getattr(cfg, 'MIN_SCAN_VOLUME_USDT', 20000000)):,.0f} | Min Age: {getattr(cfg, 'MIN_LISTING_AGE_DAYS', 60)}d")
     log.info(f"  Futures Gate : {'ON (Public OI + Funding)' if getattr(cfg, 'ENABLE_FUTURES_CONFIRMATION', True) else 'OFF'}")
-    log.info(f"  BTC Filter   : {'ON' if getattr(cfg, 'ENABLE_BTC_REGIME_FILTER', True) else 'OFF'} | BNB Warn: {'ON' if getattr(cfg, 'WARN_ZERO_BNB', True) else 'OFF'}")
-    log.info(f"  Daily / DD   : {getattr(cfg, 'MAX_DAILY_LOSS', 6.0)}% daily | {getattr(cfg, 'MAX_TOTAL_DRAWDOWN_PCT', 12.0)}% peak DD")
-    log.info(f"  Stops / BE   : Max SL {getattr(cfg, 'SCANNER_MAX_STOP_LOSS_PCT', 4.8)}% | Min TP {getattr(cfg, 'MIN_TP_PCT', 2.0)}% | BE +{getattr(cfg, 'BREAK_EVEN_TRIGGER_PCT', 1.8)}%")
+    log.info(f"  BTC Filter   : {'ON (' + str(btc_tf) + ' EMA' + str(btc_ema) + ')' if getattr(cfg, 'ENABLE_BTC_REGIME_FILTER', True) else 'OFF'} | BNB Warn: {'ON' if getattr(cfg, 'WARN_ZERO_BNB', True) else 'OFF'}")
+    log.info(f"  Daily / DD   : {getattr(cfg, 'MAX_DAILY_LOSS', 6.0)}% daily | {max_dd:.1f}% peak DD | {open_cap:.1f}% open risk")
+    if cta_on and not (cap_on or sh_on or fs_on):
+        log.info(
+            f"  CTA Stops    : Init SL {getattr(cfg, 'CTA_INITIAL_SL_ATR_MULT', 3.5)}x / "
+            f"Trail {getattr(cfg, 'CTA_CHANDELIER_ATR_MULT', 2.8)}x ATR | "
+            f"TP {getattr(cfg, 'CTA_MAX_TP_PCT', 60.0)}% | "
+            f"BE +{getattr(cfg, 'CTA_MIN_BREAK_EVEN_PCT', 2.0)}%..{getattr(cfg, 'CTA_BREAK_EVEN_TRIGGER_PCT', 3.2)}%"
+        )
+    else:
+        log.info(f"  Stops / BE   : Max SL {getattr(cfg, 'SCANNER_MAX_STOP_LOSS_PCT', 4.8)}% | Min TP {getattr(cfg, 'MIN_TP_PCT', 2.0)}% | BE +{getattr(cfg, 'BREAK_EVEN_TRIGGER_PCT', 1.8)}%")
     log.info(f"  Cooldown     : {getattr(cfg, 'SYMBOL_COOLDOWN_SEC', 3600)}s normal / {getattr(cfg, 'COOLDOWN_AFTER_SL_SEC', 43200)}s after losing SL")
     log.info("==============================================================")
 

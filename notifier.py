@@ -214,11 +214,14 @@ class TelegramNotifier:
             mode_str = f"Binance Spot (1x | LONG ONLY){env_tag}"
         cta_on = bool(getattr(c, 'ENABLE_CTA_TREND_ENGINE', True))
         fs_on = bool(is_fut and getattr(c, 'ENABLE_FUNDING_SQUEEZE_ENGINE', True))
-        cap_on = bool(getattr(c, 'FUTURES_ENABLE_CAPITULATION_LONG', False)) if is_fut else True
+        cap_on = (
+            bool(getattr(c, 'FUTURES_ENABLE_CAPITULATION_LONG', False))
+            if is_fut else bool(getattr(c, 'SPOT_ENABLE_CAPITULATION_LONG', False))
+        )
         sh_on = bool(is_fut and getattr(c, 'FUTURES_ENABLE_CLIMAX_SHORT', False))
         eng_parts = []
         if cta_on:
-            eng_parts.append("4h CTA Trend")
+            eng_parts.append("4h CTA Trend" if is_fut else "4h CTA+ Trend")
         if fs_on:
             eng_parts.append("1h FS-Long")
         if cap_on or sh_on:
@@ -236,10 +239,11 @@ class TelegramNotifier:
         is_restart: bool = False,
     ) -> bool:
         c = getattr(self, 'cfg', None)
+        is_fut = str(getattr(c, 'TRADING_MARKET', 'spot') or 'spot').lower() == 'futures'
         mode_str, engines_str = self._format_mode_summary()
-        max_open = int(getattr(c, 'MAX_OPEN_TRADES', 1) or 1)
-        open_cap = float(getattr(c, 'MAX_TOTAL_OPEN_RISK_PCT', 6.0) or 6.0)
-        max_dd = float(getattr(c, 'MAX_TOTAL_DRAWDOWN_PCT', 12.0) or 12.0)
+        max_open = int(getattr(c, 'MAX_OPEN_TRADES', 3) or 3)
+        open_cap = float(getattr(c, 'MAX_TOTAL_OPEN_RISK_PCT', 5.5 if is_fut else 7.5) or (5.5 if is_fut else 7.5))
+        max_dd = float(getattr(c, 'MAX_TOTAL_DRAWDOWN_PCT', 32.0 if is_fut else 35.0) or (32.0 if is_fut else 35.0))
         wins = int((stats or {}).get('wins', 0))
         losses = int((stats or {}).get('losses', 0))
         wr = float((stats or {}).get('win_rate_pct', 0.0))

@@ -60,7 +60,7 @@ class MarketScanner:
         self._scan_kline_cache = threading.local()
 
     def check_btc_regime(self) -> str:
-        """Returns 'BULLISH' if last closed 1h BTC candle >= EMA200, otherwise 'BEARISH' (fails closed)."""
+        """Returns 'BULLISH' if last closed BTC candle >= regime EMA (default 4h EMA180), otherwise 'BEARISH' (fails closed)."""
         if not getattr(self.cfg, 'ENABLE_BTC_REGIME_FILTER', True):
             return "BULLISH"
 
@@ -74,11 +74,11 @@ class MarketScanner:
             is_fut = (getattr(self.cfg, 'TRADING_MARKET', 'spot') == 'futures')
             interval = (
                 getattr(self.cfg, 'FUTURES_BTC_REGIME_INTERVAL', '4h')
-                if is_fut else getattr(self.cfg, 'BTC_REGIME_INTERVAL', '1h')
+                if is_fut else getattr(self.cfg, 'BTC_REGIME_INTERVAL', '4h')
             )
             ema_period = int(
                 getattr(self.cfg, 'FUTURES_BTC_REGIME_EMA_PERIOD', 180)
-                if is_fut else getattr(self.cfg, 'BTC_REGIME_EMA_PERIOD', 200)
+                if is_fut else getattr(self.cfg, 'BTC_REGIME_EMA_PERIOD', 180)
             )
             limit = max(ema_period + 300, 500)
             df = self.exchange.get_candles('BTCUSDT', interval=interval, limit=limit)
@@ -291,7 +291,13 @@ class MarketScanner:
         if not getattr(self.cfg, 'ENABLE_CTA_TREND_ENGINE', False):
             return None
         if not is_futures and getattr(self.cfg, 'CTA_SPOT_MAJORS_ONLY', True):
-            majors = set(getattr(self.cfg, 'CTA_SPOT_MAJORS', ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'LINKUSDT', 'SUIUSDT', 'AVAXUSDT', 'ADAUSDT']))
+            majors = set(getattr(self.cfg, 'CTA_SPOT_MAJORS', [
+                'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'DOGEUSDT',
+                'ADAUSDT', 'AVAXUSDT', 'LINKUSDT', 'AAVEUSDT', 'LTCUSDT', 'DOTUSDT',
+                'NEARUSDT', 'ATOMUSDT', 'APTUSDT', 'SUIUSDT', 'ARBUSDT',
+                'BCHUSDT', 'UNIUSDT', 'TRXUSDT', 'ETCUSDT', 'FILUSDT', 'OPUSDT',
+                'INJUSDT', 'FETUSDT', 'HBARUSDT',
+            ]))
             if symbol not in majors:
                 return None
         if is_futures and getattr(self.cfg, 'CTA_FUTURES_MAJORS_ONLY', False):
@@ -335,7 +341,7 @@ class MarketScanner:
             if np.isnan(atr_val) or atr_val <= 0 or (atr_val / last_close * 100.0) < min_cta_atr_pct:
                 return None
 
-            # 3-speed ATR-normalized EWMA forecast (Futures Option A: 8/32, 16/64, 32/128; Spot: 12/48, 24/96, 48/192)
+            # 3-speed ATR-normalized EWMA forecast (Option A / Option S-A: 8/32, 16/64, 32/128 on both Spot & Futures)
             from risk_manager import cta_ewma_speeds
             atr_safe = atr_series.replace(0, np.nan)
             forecast = float(sum(
@@ -510,7 +516,7 @@ class MarketScanner:
             run_cap_long = (
                 bool(getattr(self.cfg, 'FUTURES_ENABLE_CAPITULATION_LONG', False))
                 if is_futures
-                else bool(getattr(self.cfg, 'SPOT_ENABLE_CAPITULATION_LONG', True))
+                else bool(getattr(self.cfg, 'SPOT_ENABLE_CAPITULATION_LONG', False))
             )
             best_long = None
             if run_cap_long and direction in ('both', 'long_only'):

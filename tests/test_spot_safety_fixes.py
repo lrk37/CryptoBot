@@ -508,8 +508,22 @@ class TestC6AndC7SizingConfigAndRiskCap(BaseTempTest):
         self.assertNotIn("ENABLE_FUNDING_SQUEEZE_ENGINE", active_kv)
         self.assertNotIn("FUTURES_ENABLE_CAPITULATION_LONG", active_kv)
         self.assertNotIn("FUTURES_ENABLE_CLIMAX_SHORT", active_kv)
+        # Option S-A (T3) active Spot defaults in .env.example
+        self.assertEqual(active_kv.get("MAX_TRADE_USDT"), "0")
+        self.assertEqual(active_kv.get("MAX_OPEN_TRADES"), "3")
+        self.assertEqual(active_kv.get("USE_RISK_BASED_SIZING"), "True")
+        self.assertEqual(active_kv.get("CTA_RISK_PER_TRADE_PCT"), "2.5")
+        self.assertEqual(active_kv.get("CTA_APLUS_RISK_PCT"), "3.5")
+        self.assertEqual(active_kv.get("MAX_TOTAL_OPEN_RISK_PCT"), "7.5")
         self.assertNotEqual(active_kv.get("MAX_TOTAL_DRAWDOWN_PCT"), "32.0")
-        self.assertEqual(active_kv.get("MAX_TOTAL_DRAWDOWN_PCT"), "12.0")
+        self.assertEqual(active_kv.get("MAX_TOTAL_DRAWDOWN_PCT"), "35.0")
+        self.assertEqual(active_kv.get("SPOT_ENABLE_CAPITULATION_LONG"), "False")
+        self.assertEqual(active_kv.get("BTC_REGIME_INTERVAL"), "4h")
+        self.assertEqual(active_kv.get("BTC_REGIME_EMA_PERIOD"), "180")
+        self.assertEqual(active_kv.get("CTA_REQUIRE_TAKER_BUY_CONFIRM"), "True")
+        self.assertEqual(active_kv.get("ENABLE_RS30_RANKING"), "True")
+        self.assertEqual(active_kv.get("USE_MAKER_NONURGENT_EXITS"), "True")
+        self.assertEqual(active_kv.get("CONSECUTIVE_LOSS_COOLDOWN_SEC"), "14400")
 
         # Also verify python-dotenv parses .env.example cleanly with zero '#' artifacts in values
         try:
@@ -523,7 +537,7 @@ class TestC6AndC7SizingConfigAndRiskCap(BaseTempTest):
 
     def test_c7_spot_enable_capitulation_long_toggle(self):
         self.assertTrue(hasattr(real_cfg, "SPOT_ENABLE_CAPITULATION_LONG"))
-        self.assertTrue(real_cfg.SPOT_ENABLE_CAPITULATION_LONG)
+        self.assertFalse(real_cfg.SPOT_ENABLE_CAPITULATION_LONG)
 
         called_cap = []
         called_cta = []
@@ -900,6 +914,306 @@ class TestH2H3AndSpotParity(BaseTempTest):
         stop_flag.set()
         t1.join()
         self.assertEqual(errors, [])
+
+
+class TestOptionSASpotUpgrade(BaseTempTest):
+    """Dedicated verification suite for Option S-A (T3 4h CTA+ 1x Long-Only Spot Upgrade) & Futures isolation."""
+
+    @staticmethod
+    def _load_fresh_config(market_mode: str):
+        import runpy
+        cfg_path = os.path.join(ROOT, "config.py")
+        clear_keys = (
+            "TRADING_MARKET", "USE_TESTNET",
+            "FUTURES_LEVERAGE", "FUTURES_APLUS_LEVERAGE", "FUTURES_MARGIN_TYPE", "FUTURES_DIRECTION",
+            "FUTURES_BTC_REGIME_INTERVAL", "FUTURES_BTC_REGIME_EMA_PERIOD",
+            "FUTURES_ENABLE_CAPITULATION_LONG", "FUTURES_ENABLE_CLIMAX_SHORT",
+            "SPOT_ENABLE_CAPITULATION_LONG",
+            "ENABLE_CTA_TREND_ENGINE", "CTA_TREND_INTERVAL", "CTA_DONCHIAN_BARS",
+            "CTA_INITIAL_SL_ATR_MULT", "CTA_CHANDELIER_ATR_MULT", "CTA_EWMA_FAST_SPAN",
+            "CTA_MIN_FORECAST", "CTA_MIN_ATR_PCT", "CTA_MAX_STOP_LOSS_PCT", "CTA_MAX_TP_PCT",
+            "CTA_RISK_PER_TRADE_PCT", "CTA_APLUS_RISK_PCT", "SCANNER_APLUS_RISK_PCT",
+            "CTA_REQUIRE_TAKER_BUY_CONFIRM", "ENABLE_RS30_RANKING",
+            "CTA_SPOT_MAJORS_ONLY", "CTA_FUTURES_MAJORS_ONLY",
+            "ENABLE_FUNDING_SQUEEZE_ENGINE", "FUNDING_SQUEEZE_MAJORS_ONLY", "FUNDING_SQUEEZE_ENABLE_SHORT",
+            "BTC_REGIME_INTERVAL", "BTC_REGIME_EMA_PERIOD",
+            "MAX_TRADE_USDT", "USE_RISK_BASED_SIZING", "MAX_RISK_PER_TRADE_PCT",
+            "RISK_SIZING_COST_BUFFER_PCT", "USE_MAKER_NONURGENT_EXITS", "ROUND_TRIP_FEE_PCT",
+            "MAX_DAILY_LOSS", "MAX_TOTAL_DRAWDOWN_PCT", "MAX_TOTAL_OPEN_RISK_PCT",
+            "MAX_OPEN_TRADES", "CONSECUTIVE_LOSS_COOLDOWN_SEC",
+            "POSITIONS_FILE", "TRADE_LOG_FILE", "LOSS_STATE_FILE", "SCANNER_STATE_FILE",
+            "SCAN_LOG_FILE", "LOG_FILE",
+        )
+        with mock.patch.dict(os.environ, {"TRADING_MARKET": market_mode}, clear=False):
+            for k in clear_keys:
+                if k != "TRADING_MARKET":
+                    os.environ.pop(k, None)
+            with mock.patch("dotenv.load_dotenv", lambda *a, **k: False):
+                ns = runpy.run_path(cfg_path)
+        return types.SimpleNamespace(**{k: v for k, v in ns.items() if k.isupper()})
+
+    def test_option_sa_spot_defaults_exact_t3_parity(self):
+        from risk_manager import cta_ewma_speeds
+
+        c = self._load_fresh_config("spot")
+        self.assertEqual(c.TRADING_MARKET, "spot")
+        self.assertFalse(c.IS_FUTURES)
+
+        # 25 verified Spot majors (= CTA_FUTURES_MAJORS excl. BNBUSDT); BNBUSDT stays blacklisted on Spot
+        self.assertTrue(c.CTA_SPOT_MAJORS_ONLY)
+        self.assertEqual(len(c.CTA_SPOT_MAJORS), 25)
+        self.assertNotIn("BNBUSDT", c.CTA_SPOT_MAJORS)
+        self.assertIn("BNBUSDT", c.SNIPE_BLACKLIST)
+        self.assertEqual(set(c.CTA_SPOT_MAJORS), set(c.CTA_FUTURES_MAJORS) - {"BNBUSDT"})
+
+        # 4h CTA+ Option S-A core params
+        self.assertTrue(c.ENABLE_CTA_TREND_ENGINE)
+        self.assertEqual(c.CTA_TREND_INTERVAL, "4h")
+        self.assertEqual(c.CTA_DONCHIAN_BARS, 120)
+        self.assertAlmostEqual(c.CTA_INITIAL_SL_ATR_MULT, 3.5)
+        self.assertAlmostEqual(c.CTA_CHANDELIER_ATR_MULT, 2.8)
+        self.assertEqual(c.CTA_EWMA_FAST_SPAN, 8)
+        self.assertEqual(cta_ewma_speeds(c), ((8, 32, 0.35), (16, 64, 0.35), (32, 128, 0.30)))
+        self.assertAlmostEqual(c.CTA_MAX_TP_PCT, 60.0)
+        self.assertTrue(c.CTA_REQUIRE_TAKER_BUY_CONFIRM)
+        self.assertTrue(c.ENABLE_RS30_RANKING)
+
+        # 4h BTC EMA180 regime & Capitulation disabled
+        self.assertEqual(c.BTC_REGIME_INTERVAL, "4h")
+        self.assertEqual(c.BTC_REGIME_EMA_PERIOD, 180)
+        self.assertFalse(c.SPOT_ENABLE_CAPITULATION_LONG)
+
+        # T3 sizing, slots, caps, maker exits & 4h consecutive-loss cooldown
+        self.assertTrue(c.USE_RISK_BASED_SIZING)
+        self.assertAlmostEqual(c.MAX_TRADE_USDT, 0.0)
+        self.assertTrue(c.USE_MAKER_NONURGENT_EXITS)
+        self.assertEqual(c.MAX_OPEN_TRADES, 3)
+        self.assertAlmostEqual(c.CTA_RISK_PER_TRADE_PCT, 2.5)
+        self.assertAlmostEqual(c.CTA_APLUS_RISK_PCT, 3.5)
+        self.assertAlmostEqual(c.MAX_TOTAL_OPEN_RISK_PCT, 7.5)
+        self.assertAlmostEqual(c.MAX_TOTAL_DRAWDOWN_PCT, 35.0)
+        self.assertEqual(c.CONSECUTIVE_LOSS_COOLDOWN_SEC, 14400)
+
+    def test_futures_defaults_100pct_unchanged(self):
+        from risk_manager import cta_ewma_speeds
+
+        f = self._load_fresh_config("futures")
+        self.assertEqual(f.TRADING_MARKET, "futures")
+        self.assertTrue(f.IS_FUTURES)
+        self.assertEqual(f.FUTURES_LEVERAGE, 3)
+        self.assertEqual(f.FUTURES_APLUS_LEVERAGE, 5)
+        self.assertEqual(f.FUTURES_MARGIN_TYPE, "ISOLATED")
+        self.assertEqual(f.FUTURES_DIRECTION, "both")
+        self.assertEqual(f.FUTURES_BTC_REGIME_INTERVAL, "4h")
+        self.assertEqual(f.FUTURES_BTC_REGIME_EMA_PERIOD, 180)
+
+        # 26 Futures majors incl. BNBUSDT
+        self.assertTrue(f.CTA_FUTURES_MAJORS_ONLY)
+        self.assertEqual(len(f.CTA_FUTURES_MAJORS), 26)
+        self.assertIn("BNBUSDT", f.CTA_FUTURES_MAJORS)
+
+        # Option A + Upgrade C Futures risk/sizing defaults untouched
+        self.assertAlmostEqual(f.CTA_INITIAL_SL_ATR_MULT, 3.5)
+        self.assertAlmostEqual(f.CTA_CHANDELIER_ATR_MULT, 2.8)
+        self.assertEqual(f.CTA_EWMA_FAST_SPAN, 8)
+        self.assertEqual(cta_ewma_speeds(f), ((8, 32, 0.35), (16, 64, 0.35), (32, 128, 0.30)))
+        self.assertAlmostEqual(f.CTA_MAX_TP_PCT, 60.0)
+        self.assertAlmostEqual(f.CTA_RISK_PER_TRADE_PCT, 1.8)
+        self.assertAlmostEqual(f.CTA_APLUS_RISK_PCT, 2.5)
+        self.assertAlmostEqual(f.SCANNER_APLUS_RISK_PCT, 2.0)
+        self.assertAlmostEqual(f.MAX_RISK_PER_TRADE_PCT, 1.5)
+        self.assertAlmostEqual(f.RISK_SIZING_COST_BUFFER_PCT, 0.40)
+        self.assertAlmostEqual(f.ROUND_TRIP_FEE_PCT, 0.10)
+        self.assertAlmostEqual(f.MAX_TRADE_USDT, 20.0)
+        self.assertEqual(f.MAX_OPEN_TRADES, 3)
+        self.assertAlmostEqual(f.MAX_TOTAL_OPEN_RISK_PCT, 5.5)
+        self.assertAlmostEqual(f.MAX_TOTAL_DRAWDOWN_PCT, 32.0)
+        self.assertEqual(f.CONSECUTIVE_LOSS_COOLDOWN_SEC, 14400)
+        self.assertTrue(f.USE_RISK_BASED_SIZING)
+        self.assertTrue(f.USE_MAKER_NONURGENT_EXITS)
+        self.assertTrue(f.CTA_REQUIRE_TAKER_BUY_CONFIRM)
+        self.assertTrue(f.ENABLE_RS30_RANKING)
+
+        # Futures engine toggles & isolated state files untouched
+        self.assertTrue(f.ENABLE_FUNDING_SQUEEZE_ENGINE)
+        self.assertTrue(f.FUNDING_SQUEEZE_MAJORS_ONLY)
+        self.assertFalse(f.FUNDING_SQUEEZE_ENABLE_SHORT)
+        self.assertFalse(f.FUTURES_ENABLE_CAPITULATION_LONG)
+        self.assertFalse(f.FUTURES_ENABLE_CLIMAX_SHORT)
+        self.assertEqual(f.POSITIONS_FILE, "positions_futures.json")
+        self.assertEqual(f.TRADE_LOG_FILE, "trade_log_futures.json")
+        self.assertEqual(f.LOSS_STATE_FILE, "loss_state_futures.json")
+        self.assertEqual(f.SCANNER_STATE_FILE, "scanner_state_futures.json")
+        self.assertEqual(f.SCAN_LOG_FILE, "scan_history_futures.jsonl")
+        self.assertEqual(f.LOG_FILE, "bot_futures.log")
+
+    def test_option_sa_spot_end_to_end_cta_entry_t3_sizing_maker_exit_and_cap_suppression(self):
+        cfg = self._cfg()  # Pure Spot Option S-A defaults directly from config.py!
+
+        # 1. Spot check_btc_regime() queries 4h BTC EMA180
+        btc_queries = []
+        idx_4h = pd.date_range("2026-06-01", periods=260, freq="4h", tz="UTC")
+        btc_bull_c = np.linspace(50000.0, 90000.0, 260)
+        df_btc_4h = pd.DataFrame({
+            "open": btc_bull_c, "high": btc_bull_c + 200.0, "low": btc_bull_c - 200.0,
+            "close": btc_bull_c, "volume": np.full(260, 1000.0), "quote_vol": btc_bull_c * 1000.0,
+        }, index=idx_4h)
+
+        # 2. Expanded 25 Spot majors (e.g. INJUSDT) emit 4h CTA+ signals with fc8 + TBR + RS30 while 1h Cap is suppressed!
+        closes_4h = np.concatenate([np.full(180, 100.0), np.linspace(100.5, 130.0, 78), [136.0, 136.4]])
+        df_inj_4h = pd.DataFrame({
+            "open": closes_4h - 0.5, "high": closes_4h + 2.0, "low": closes_4h - 2.0,
+            "close": closes_4h, "volume": np.full(260, 1000.0), "quote_vol": closes_4h * 1000.0,
+            "tb_base": np.full(260, 620.0),  # TBR = 0.62 >= 0.50
+        }, index=idx_4h)
+        idx_1d = pd.date_range("2026-05-01", periods=40, freq="1D", tz="UTC")
+        df_btc_1d = pd.DataFrame({"close": np.linspace(100.0, 108.0, 40)}, index=idx_1d)
+
+        cap_calls = []
+        buys = []
+        exit_routes = []
+        free_usdt = {"v": 1000.0}
+
+        def _get_candles(sym, interval="4h", limit=500):
+            if sym == "BTCUSDT" and interval == "4h":
+                btc_queries.append((sym, interval, limit))
+                return df_btc_4h
+            if sym == "BTCUSDT" and interval == "1d":
+                return df_btc_1d
+            return df_inj_4h
+
+        ex = types.SimpleNamespace(
+            is_futures=False,
+            get_candles=_get_candles,
+            get_listing_age_days=lambda *a, **k: 300,
+            get_spread_pct=lambda s: 0.03,
+            get_usdt_balance=lambda: free_usdt["v"],
+            get_portfolio_value=lambda **k: 1000.0,
+            get_min_notional=lambda s: 5.0,
+            get_asset_balance_fresh=lambda s: 2.5,
+            get_asset_total=lambda s: 2.5,
+            is_sellable_qty=lambda s, q, px=0.0: q > 0.001,
+            market_buy=lambda s, usdt_amount=0.0, **k: (
+                buys.append((s, usdt_amount)) or {
+                    "symbol": s, "orderId": len(buys), "status": "FILLED",
+                    "executedQty": str(usdt_amount / 100.0), "cummulativeQuoteQty": str(usdt_amount),
+                }
+            ),
+            close_position_maker_with_fallback=lambda s, q, side="LONG", client_oid=None, on_oid_update=None: (
+                exit_routes.append(("MAKER", s, q)) or {
+                    "symbol": s, "orderId": 901, "status": "FILLED",
+                    "executedQty": str(q), "cummulativeQuoteQty": str(q * 112.0),
+                }
+            ),
+            market_sell=lambda s, q, client_oid=None: (
+                exit_routes.append(("MARKET", s, q)) or {
+                    "symbol": s, "orderId": 902, "status": "FILLED",
+                    "executedQty": str(q), "cummulativeQuoteQty": str(q * 92.0),
+                }
+            ),
+            avg_fill_price=lambda o: float(o["cummulativeQuoteQty"]) / float(o["executedQty"]),
+            net_executed_qty=lambda o, s: float(o["executedQty"]),
+            create_oco_sell=lambda *a, **k: {"orderListId": 55},
+            cancel_oco_order=lambda *a, **k: True,
+            get_oco_fill=lambda *a, **k: {"status": "CANCELED"},
+        )
+
+        sc = MarketScanner(ex, cfg)
+        self.assertEqual(sc.check_btc_regime(), "BULLISH")
+        self.assertEqual(btc_queries[-1][:2], ("BTCUSDT", "4h"))
+
+        sc._analyze_symbol_tf = lambda s, tf: cap_calls.append((s, tf)) or None
+        sc._is_4h_window_fresh = lambda: True
+        res_inj = sc._analyze_symbol("INJUSDT", btc_regime="BULLISH")
+        self.assertEqual(cap_calls, [], "SPOT_ENABLE_CAPITULATION_LONG=False must suppress 15m/1h Capitulation")
+        self.assertIsNotNone(res_inj)
+        self.assertEqual(res_inj.candidate_type, "cta_trend")
+        self.assertIn("TBR=0.62", res_inj.reason)
+        self.assertIn("RS30=", res_inj.reason)
+        # BNBUSDT must remain rejected by Spot CTA majors filter
+        self.assertIsNone(sc._analyze_cta_trend_4h("BNBUSDT", is_futures=False, direction="long_only"))
+
+        # 3. End-to-end T3 sizing (2.5% base / 3.5% A+, 7.5% open cap, 3 slots, MAX_TRADE_USDT=0) + 2.8x trail + Maker exit!
+        rm = RiskManager(cfg)
+        rm.set_exchange(ex)
+        nt = FakeNotifier()
+        with mock.patch.object(bot_mod, "cfg", cfg):
+            eng = bot_mod.ScannerEngine(ex, rm, nt)
+
+            # Base CTA signal: ATR=2.0 on $100 -> init SL=7.0% + 0.3% buf = 7.3% -> 2.5% of $1000 / 0.073 = $342.47!
+            sig_base = make_scan_result("INJUSDT", score=92.0, close_price=100.0, atr=2.0, candidate_type="cta_trend", timeframe="4h", is_aplus=False)
+            self.assertTrue(eng._execute_entry(sig_base))
+            self.assertAlmostEqual(buys[-1][1], 25.0 / 0.073, places=1)
+            free_usdt["v"] -= buys[-1][1]
+
+            pos_inj = rm.get_position("INJUSDT")
+            self.assertAlmostEqual(pos_inj.stop_loss, 93.0, places=4)     # 3.5x init SL
+            self.assertAlmostEqual(pos_inj.take_profit, 160.0, places=4)  # 60% right-tail TP
+
+            # A+ CTA signal on Slot 2: 3.5% of $1000 / 0.073 = $479.45 (NOT clipped to $330; total open risk = 6.0% <= 7.5%!)
+            sig_ap = make_scan_result("DOGEUSDT", score=94.0, close_price=100.0, atr=2.0, candidate_type="cta_trend", timeframe="4h", is_aplus=True)
+            self.assertTrue(eng._execute_entry(sig_ap))
+            self.assertAlmostEqual(buys[-1][1], 35.0 / 0.073, places=1)
+            free_usdt["v"] -= buys[-1][1]
+
+            # Slot 3: only 1.5% risk remains under 7.5% cap ($15 / 0.073 = $205.48, bounded by remaining cash ~$178.08)
+            sig_s3 = make_scan_result("FETUSDT", score=91.0, close_price=100.0, atr=2.0, candidate_type="cta_trend", timeframe="4h", is_aplus=False)
+            self.assertTrue(eng._execute_entry(sig_s3))
+            self.assertLessEqual(buys[-1][1], free_usdt["v"] * 0.99 + 0.01)
+
+            # Rolling Chandelier tightens at 2.8x ATR on Spot (112 - 2.8 * 2.0 = 106.4)
+            rm.set_exchange(None)  # Use entry ATR=2.0 deterministically
+            self.assertEqual(rm.evaluate(pos_inj, 112.0), "HOLD")
+            self.assertAlmostEqual(pos_inj.stop_loss, 106.4, places=4)
+
+            # Non-urgent exit (TREND_INVALIDATED) routes to Maker chase; urgent STOP_LOSS routes to instant market_sell!
+            eng._close_position("INJUSDT", pos_inj, 112.0, "TREND_INVALIDATED")
+            pos_doge = rm.get_position("DOGEUSDT")
+            eng._close_position("DOGEUSDT", pos_doge, 92.0, "STOP_LOSS")
+
+        self.assertEqual(exit_routes[0][0], "MAKER")
+        self.assertEqual(exit_routes[0][1], "INJUSDT")
+        self.assertEqual(exit_routes[1][0], "MARKET")
+        self.assertEqual(exit_routes[1][1], "DOGEUSDT")
+
+    def test_option_sa_spot_banner_heartbeat_and_audit_messages(self):
+        import audit as audit_mod
+        from notifier import TelegramNotifier
+
+        cfg = self._cfg(API_KEY="spot_key_1234", ENABLE_TELEGRAM=True, TELEGRAM_TOKEN="T", TELEGRAM_CHAT_ID="C")
+
+        # 1. Telegram startup heartbeat displays accurate Option S-A Spot summary
+        tn = TelegramNotifier(cfg)
+        sent = []
+        tn.send = lambda msg, parse_mode=None: sent.append(msg) or True
+        tn.startup_heartbeat(portfolio_val=1000.0, free_usdt=1000.0, peak_val=1000.0, open_positions=[], stats={})
+        self.assertEqual(len(sent), 1)
+        self.assertIn("4h CTA+ Trend", sent[0])
+        self.assertNotIn("15m/1h Sniper", sent[0])
+        self.assertIn("7.5% Open Risk | 35.0% Max DD", sent[0])
+        self.assertIn("0 / 3", sent[0])
+
+        # 2. bot.print_banner() logs accurate Option S-A Spot settings
+        logged = []
+        with mock.patch.object(bot_mod, "cfg", cfg), \
+             mock.patch.object(bot_mod.log, "info", side_effect=lambda m: logged.append(str(m))):
+            bot_mod.print_banner()
+        banner_txt = "\n".join(logged)
+        self.assertIn("4h CTA+ Trend", banner_txt)
+        self.assertNotIn("15m/1h Sniper", banner_txt)
+        self.assertIn("Max Open: 3", banner_txt)
+        self.assertIn("4h EMA180", banner_txt)
+        self.assertIn("35.0% peak DD", banner_txt)
+        self.assertIn("7.5% open risk", banner_txt)
+        self.assertIn("Init SL 3.5x / Trail 2.8x ATR | TP 60.0%", banner_txt)
+
+        # 3. audit.run_audit() passes cleanly on Spot Option S-A T3 with 0 open-risk warnings!
+        with mock.patch.object(audit_mod, "cfg", cfg):
+            aud = audit_mod.run_audit(base_dir=self.tmp, check_live=False)
+        self.assertTrue(aud["ok"])
+        self.assertFalse(any("MAX_TOTAL_OPEN_RISK_PCT" in w for w in aud["warnings"]), f"Unexpected warnings: {aud['warnings']}")
+        self.assertTrue(any("7.5% total open risk" in p and "35.0% peak DD (3 max slots)" in p for p in aud["passes"]))
+        self.assertTrue(any("4h CTA+ Trend (25 majors excl. BNBUSDT | BTC 4h EMA180)" in p for p in aud["passes"]))
 
 
 if __name__ == "__main__":

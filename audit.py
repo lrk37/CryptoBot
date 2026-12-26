@@ -45,11 +45,11 @@ def run_audit(base_dir: str = ".", check_live: bool = False, test_write: bool = 
     lev = int(getattr(cfg, "FUTURES_LEVERAGE", 3) or 3)
     ap_lev = int(getattr(cfg, "FUTURES_APLUS_LEVERAGE", 5) or 5)
     ap_on = bool(getattr(cfg, "ENABLE_CONVICTION_SIZING", True))
-    max_open = int(getattr(cfg, "MAX_OPEN_TRADES", 1) or 1)
-    open_risk_cap = float(getattr(cfg, "MAX_TOTAL_OPEN_RISK_PCT", 6.0) or 0.0)
+    max_open = int(getattr(cfg, "MAX_OPEN_TRADES", 3) or 3)
+    open_risk_cap = float(getattr(cfg, "MAX_TOTAL_OPEN_RISK_PCT", 5.5 if is_fut else 7.5) or 0.0)
     daily_loss_cap = float(getattr(cfg, "MAX_DAILY_LOSS", 6.0) or 6.0)
-    max_dd_cap = float(getattr(cfg, "MAX_TOTAL_DRAWDOWN_PCT", 12.0) or 12.0)
-    rbs = bool(getattr(cfg, "USE_RISK_BASED_SIZING", False))
+    max_dd_cap = float(getattr(cfg, "MAX_TOTAL_DRAWDOWN_PCT", 32.0 if is_fut else 35.0) or (32.0 if is_fut else 35.0))
+    rbs = bool(getattr(cfg, "USE_RISK_BASED_SIZING", True))
 
     # 1. Configuration & Risk Guardrails
     if is_fut and not rbs:
@@ -61,10 +61,24 @@ def run_audit(base_dir: str = ".", check_live: bool = False, test_write: bool = 
         warnings.append(f"FUTURES_LEVERAGE={lev}x exceeds the backtest-validated 3x base sweet spot.")
     elif is_fut:
         passes.append(f"Futures leverage: {lev}x base" + (f" / {ap_lev}x [A+]" if ap_on else "") + f" ({getattr(cfg, 'FUTURES_MARGIN_TYPE', 'ISOLATED')})")
+    else:
+        spot_cta = bool(getattr(cfg, "ENABLE_CTA_TREND_ENGINE", True))
+        spot_cap = bool(getattr(cfg, "SPOT_ENABLE_CAPITULATION_LONG", False))
+        spot_eng = " + ".join(
+            [e for e, on in [("4h CTA+ Trend", spot_cta), ("15m/1h Capitulation", spot_cap)] if on]
+        ) or "None"
+        spot_maj_cnt = len(getattr(cfg, "CTA_SPOT_MAJORS", []) or [])
+        spot_btc_tf = getattr(cfg, "BTC_REGIME_INTERVAL", "4h")
+        spot_btc_ema = int(getattr(cfg, "BTC_REGIME_EMA_PERIOD", 180))
+        passes.append(
+            f"Spot engines: {spot_eng} ({spot_maj_cnt} majors excl. BNBUSDT | BTC {spot_btc_tf} EMA{spot_btc_ema})"
+        )
 
-    if open_risk_cap <= 0 or open_risk_cap > daily_loss_cap:
+    # Futures enforces open_risk_cap <= daily_loss_cap (5.5% <= 6.0%); 1x Spot Option S-A T3 allows 7.5% across 3 multi-day slots
+    max_allowed_open_risk = daily_loss_cap if is_fut else max(daily_loss_cap, 7.5)
+    if open_risk_cap <= 0 or open_risk_cap > max_allowed_open_risk:
         warnings.append(
-            f"MAX_TOTAL_OPEN_RISK_PCT ({open_risk_cap:.1f}%) should be > 0 and <= MAX_DAILY_LOSS ({daily_loss_cap:.1f}%)."
+            f"MAX_TOTAL_OPEN_RISK_PCT ({open_risk_cap:.1f}%) should be > 0 and <= {max_allowed_open_risk:.1f}%."
         )
     else:
         passes.append(
