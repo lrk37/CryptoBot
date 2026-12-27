@@ -213,6 +213,7 @@ class TelegramNotifier:
             env_tag = " [TESTNET]" if testnet else " [LIVE]"
             mode_str = f"Binance Spot (1x | LONG ONLY){env_tag}"
         cta_on = bool(getattr(c, 'ENABLE_CTA_TREND_ENGINE', True))
+        dm_on = bool((not is_fut) and getattr(c, 'ENABLE_SPOT_DYN3T', False))
         fs_on = bool(is_fut and getattr(c, 'ENABLE_FUNDING_SQUEEZE_ENGINE', True))
         cap_on = (
             bool(getattr(c, 'FUTURES_ENABLE_CAPITULATION_LONG', False))
@@ -222,6 +223,8 @@ class TelegramNotifier:
         eng_parts = []
         if cta_on:
             eng_parts.append("4h CTA Trend" if is_fut else "4h CTA+ Trend")
+        if dm_on:
+            eng_parts.append("DYN3T (3T)")
         if fs_on:
             eng_parts.append("1h FS-Long")
         if cap_on or sh_on:
@@ -243,7 +246,9 @@ class TelegramNotifier:
         mode_str, engines_str = self._format_mode_summary()
         max_open = int(getattr(c, 'MAX_OPEN_TRADES', 3) or 3)
         open_cap = float(getattr(c, 'MAX_TOTAL_OPEN_RISK_PCT', 5.5 if is_fut else 7.5) or (5.5 if is_fut else 7.5))
-        max_dd = float(getattr(c, 'MAX_TOTAL_DRAWDOWN_PCT', 32.0 if is_fut else 35.0) or (32.0 if is_fut else 35.0))
+        dm_on = bool((not is_fut) and getattr(c, 'ENABLE_SPOT_DYN3T', False))
+        default_dd = 32.0 if is_fut else (50.0 if dm_on else 35.0)
+        max_dd = float(getattr(c, 'MAX_TOTAL_DRAWDOWN_PCT', default_dd) or default_dd)
         wins = int((stats or {}).get('wins', 0))
         losses = int((stats or {}).get('losses', 0))
         wr = float((stats or {}).get('win_rate_pct', 0.0))

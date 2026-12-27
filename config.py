@@ -143,6 +143,25 @@ FUNDING_SQUEEZE_MAX_ATR_PCT = float(os.getenv('FUNDING_SQUEEZE_MAX_ATR_PCT', '2.
 FUNDING_SQUEEZE_MAX_OI_24H_PCT = float(os.getenv('FUNDING_SQUEEZE_MAX_OI_24H_PCT', '5.0'))  # Block crowded OI buildup (6Y PF 0.66 poison)
 MIN_SL_ATR_RATIO = float(os.getenv('MIN_SL_ATR_RATIO', '1.8'))  # Never enter non-CTA if clamped SL < 1.8x ATR!
 
+# --- 1e. Spot-Only DYN3T: Dynamic 3-Tranche Dual-Momentum Rotation (1x Long-Only Idle Cash) ---
+# Verified 6Y 1x Spot (25 majors excl. BNBUSDT, strict causal bar order): +2,137% (14-phase med) to +3,441% (MAKER)
+# vs +342%-+428% for CTA+ alone, with 0 leverage, 0 shorts, 0 liquidations. Requires ~$100-$150+ equity for 3T sizing
+# (accounts below ~$100 gracefully skip DYN3T legs while CTA+ runs normally). Strictly disabled on Futures.
+ENABLE_SPOT_DYN3T = (
+    (not IS_FUTURES)
+    and (os.getenv('ENABLE_SPOT_DYN3T', 'True').lower() in ('true', '1', 't'))
+)
+DYN3T_TOP_K = int(os.getenv('DYN3T_TOP_K', '3'))
+DYN3T_RANK_BUFFER = int(os.getenv('DYN3T_RANK_BUFFER', '2'))          # Hold existing leg if still in top K+2=5
+DYN3T_REBAL_HOURS = int(os.getenv('DYN3T_REBAL_HOURS', '336'))        # 14 days (biweekly)
+DYN3T_TRANCHE_OFFSETS = (0, 112, 224)                                 # 3 staggered tranches (0h, 4.67d, 9.33d)
+DYN3T_MOM_LOOKBACK_DAYS = int(os.getenv('DYN3T_MOM_LOOKBACK_DAYS', '14'))
+DYN3T_BTC_EMA_DAYS = int(os.getenv('DYN3T_BTC_EMA_DAYS', '200'))      # BTC 1d EMA200 macro filter
+DYN3T_BTC_RET_DAYS = int(os.getenv('DYN3T_BTC_RET_DAYS', '30'))       # BTC 30d return > 0 macro filter
+DYN3T_STOP_LOSS_PCT = float(os.getenv('DYN3T_STOP_LOSS_PCT', '25.0')) # Hard -25% client stop-loss per leg
+DYN3T_MAX_EQUITY_FRAC = float(os.getenv('DYN3T_MAX_EQUITY_FRAC', '0.70'))  # Cap idle cash deployed at 70% of equity
+DYN3T_STATE_FILE = os.getenv('DYN3T_STATE_FILE', 'dyn3t_state.json')
+
 # --- 2. Strategy & Dual-Timeframe Scanner Settings ---
 ENABLE_SCANNER = True
 STRATEGY_MODE = 'capitulation'  # 'capitulation' (Dual-Regime Mean Reversion) or 'breakout'
@@ -251,8 +270,13 @@ SNIPE_BLACKLIST = [
 ]
 
 # --- 7. Portfolio Risk & Circuit Breaker Limits ---
-MAX_DAILY_LOSS = float(os.getenv('MAX_DAILY_LOSS', '6'))
-MAX_TOTAL_DRAWDOWN_PCT = float(os.getenv('MAX_TOTAL_DRAWDOWN_PCT', '32.0' if IS_FUTURES else '35.0'))  # Aligned above 28.5% 6Y Futures MaxDD / 30.8% 6Y Spot T3 MaxDD (0 hist trips)
+MAX_DAILY_LOSS = float(os.getenv('MAX_DAILY_LOSS', '12.0' if (not IS_FUTURES and ENABLE_SPOT_DYN3T) else '6'))
+MAX_TOTAL_DRAWDOWN_PCT = float(
+    os.getenv(
+        'MAX_TOTAL_DRAWDOWN_PCT',
+        '32.0' if IS_FUTURES else ('50.0' if ENABLE_SPOT_DYN3T else '35.0'),
+    )
+)  # Aligned above 6Y MaxDD: Futures 32%, Spot CTA+ 35%, Spot CTA++DYN3T 50% (14-phase med DD 45%)
 MAX_TOTAL_OPEN_RISK_PCT = float(os.getenv('MAX_TOTAL_OPEN_RISK_PCT', '5.5' if IS_FUTURES else '7.5'))   # Aggregate stop-loss risk cap across all open slots (Futures: 5.5%; Spot T3: 7.5%)
 MAX_OPEN_TRADES = int(os.getenv('MAX_OPEN_TRADES', '3'))
 MAX_CONSECUTIVE_LOSSES = 2

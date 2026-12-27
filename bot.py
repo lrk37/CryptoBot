@@ -26,6 +26,7 @@ from scanner import MarketScanner, ScanResult
 from notifier import TelegramNotifier
 from chart_logger import save_trade_chart
 from scan_logger import log_scan_candidates, update_forward_returns
+from dyn3t_engine import Dyn3TEngine
 
 # Configure Logging
 log_format = '%(asctime)s  %(levelname)-8s  [%(threadName)-12s]  %(message)s'
@@ -74,6 +75,52 @@ class ScannerEngine:
 
         self._load_scanner_state()
         self.sync_active_symbols()
+        self.dyn3t = (
+            Dyn3TEngine(cfg, exchange, risk_mgr, notifier, order_lock=self._order_reconcile_lock)
+            if ((not self._is_futures()) and getattr(cfg, 'ENABLE_SPOT_DYN3T', False))
+            else None
+        )
+
+    def _dyn3t_held_qty(self, symbol: str) -> float:
+        if self._is_futures() or self.dyn3t is None:
+            return 0.0
+        return float(self.dyn3t.held_qty(symbol) or 0.0)
+
+    def _combined_spot_holdings(self) -> tuple[list[str], dict[str, float], dict[str, float]]:
+        """Merge CTA+ positions and Spot DYN3T holdings so portfolio valuation & breaker see true equity."""
+        pos_symbols = list(self.risk_mgr.all_position_symbols())
+        pos_qty: dict[str, float] = {}
+        pos_fallback: dict[str, float] = {}
+        for s in pos_symbols:
+            p_ = self.risk_mgr.get_position(s)
+            if p_:
+                pos_qty[s] = float(p_.quantity or 0.0)
+                if p_.entry_price > 0:
+                    pos_fallback[s] = float(p_.entry_price)
+        if (not self._is_futures()) and self.dyn3t is not None:
+            dm_qtys = self.dyn3t.held_quantities()
+            dm_fb = self.dyn3t.fallback_prices()
+            for sym, q in dm_qtys.items():
+                if q <= 0:
+                    continue
+                if sym not in pos_qty:
+                    pos_symbols.append(sym)
+                    pos_qty[sym] = q
+                else:
+                    pos_qty[sym] += q
+                if sym not in pos_fallback and sym in dm_fb:
+                    pos_fallback[sym] = dm_fb[sym]
+        return pos_symbols, pos_qty, pos_fallback
+
+    def _run_dyn3t_scan(self, portfolio_val: float, circuit_halted: bool = False):
+        if self._is_futures() or self.dyn3t is None:
+            return
+        try:
+            free_u = float(self.exchange.get_usdt_balance() or 0.0)
+            eq_val = float(portfolio_val) if (portfolio_val and portfolio_val > 0) else free_u
+            self.dyn3t.scan_tick(total_equity=eq_val, free_usdt=free_u, circuit_halted=circuit_halted)
+        except Exception as e:
+            log.error(f"[DYN3T SCAN ERROR] {e}", exc_info=True)
 
     def sync_active_symbols(self):
         """Synchronize _active_symbols with RiskManager's currently open positions."""
@@ -421,11 +468,14 @@ class ScannerEngine:
         # so a filled buy after restart is tracked in pos_symbols and never looks like a 99% balance wipe!
         self._reconcile_pending_buys()
 
-        if (not self._is_futures()) and self._pending_buy_count() > 0:
+        dm_pending_buys = self.dyn3t.pending_buy_count() if ((not self._is_futures()) and self.dyn3t is not None) else 0
+        portfolio_val = 0.0
+        if (not self._is_futures()) and (self._pending_buy_count() + dm_pending_buys) > 0:
             if getattr(self.risk_mgr, '_halted', False) or getattr(self.risk_mgr, 'peak_halted', False):
+                self._run_dyn3t_scan(0.0, circuit_halted=True)
                 return
             log.info(
-                f"[CIRCUIT BREAKER DEFERRED] {self._pending_buy_count()} unresolved Spot pending buy(s); "
+                f"[CIRCUIT BREAKER DEFERRED] {self._pending_buy_count() + dm_pending_buys} unresolved Spot pending buy(s); "
                 f"deferring Spot equity/breaker check until reconciled."
             )
             if self.risk_mgr.is_loss_halted():
@@ -436,15 +486,7 @@ class ScannerEngine:
         else:
             # F-07: Always evaluate portfolio value, daily heartbeat, and circuit breaker BEFORE loss-halt return
             # so daily heartbeats & drawdown checks never get skipped during a consecutive-loss cooldown.
-            pos_symbols = self.risk_mgr.all_position_symbols()
-            pos_qty = {}
-            pos_fallback_prices = {}
-            for s in pos_symbols:
-                p_ = self.risk_mgr.get_position(s)
-                if p_:
-                    pos_qty[s] = p_.quantity
-                    if p_.entry_price > 0:
-                        pos_fallback_prices[s] = p_.entry_price
+            pos_symbols, pos_qty, pos_fallback_prices = self._combined_spot_holdings()
             try:
                 portfolio_val = self.exchange.get_portfolio_value(
                     symbols=pos_symbols, quantities=pos_qty, fallback_prices=pos_fallback_prices
@@ -467,6 +509,8 @@ class ScannerEngine:
                             else ""
                         )
                         self.notifier.alert(f"🛑 Circuit breaker tripped! {halt_rsn}. Trading halted.{hint}")
+                # Even while halted, allow DYN3T bear-cash exits (risk-reducing only; blocks new buys)
+                self._run_dyn3t_scan(portfolio_val, circuit_halted=True)
                 return
 
             if self.risk_mgr.is_loss_halted():
@@ -484,10 +528,12 @@ class ScannerEngine:
                     f"⏸️ Consecutive loss halt active ({getattr(self.risk_mgr, 'consecutive_losses', 0)} consecutive losses); scanning paused.{res_str}",
                     min_interval=86400.0,
                 )
+                self._run_dyn3t_scan(portfolio_val, circuit_halted=True)
                 return
 
             if self.risk_mgr.open_count() + self._pending_buy_count() >= getattr(cfg, 'MAX_OPEN_TRADES', 1):
                 log.info("[SCANNER ENGINE] Max open trades (or unresolved entry) reached - skipping scan")
+                self._run_dyn3t_scan(portfolio_val, circuit_halted=False)
                 return
 
         btc_status = self.scanner.check_btc_regime()
@@ -509,6 +555,7 @@ class ScannerEngine:
             except Exception as e:
                 log.warning(f"[SCAN LOGGER] Forward tracking exception: {e}")
             self._rotate_scores()
+            self._run_dyn3t_scan(portfolio_val, circuit_halted=False)
             return
 
         now = time.time()
@@ -615,6 +662,8 @@ class ScannerEngine:
                 log.warning(f"[SCAN LOGGER] Forward tracking exception: {e}")
 
         self._rotate_scores()
+        # Run Spot DYN3T AFTER CTA+ priority entries so CTA+ always gets first claim on idle USDT
+        self._run_dyn3t_scan(portfolio_val, circuit_halted=False)
 
     def _pending_buy_count(self) -> int:
         with self._state_lock:
@@ -727,7 +776,10 @@ class ScannerEngine:
                 return self.exchange.get_asset_balance_fresh(symbol, side=side)
             except TypeError:
                 pass
-        return self.exchange.get_asset_balance_fresh(symbol)
+            return self.exchange.get_asset_balance_fresh(symbol)
+        raw_free = float(self.exchange.get_asset_balance_fresh(symbol) or 0.0)
+        dm_qty = self._dyn3t_held_qty(symbol)
+        return max(0.0, raw_free - dm_qty) if dm_qty > 0 else raw_free
 
     def _get_position_total_balance(self, symbol: str, side: str = 'LONG') -> float:
         if not hasattr(self.exchange, 'get_asset_total'):
@@ -737,7 +789,10 @@ class ScannerEngine:
                 return self.exchange.get_asset_total(symbol, side=side)
             except TypeError:
                 pass
-        return self.exchange.get_asset_total(symbol)
+            return self.exchange.get_asset_total(symbol)
+        raw_total = float(self.exchange.get_asset_total(symbol) or 0.0)
+        dm_qty = self._dyn3t_held_qty(symbol)
+        return max(0.0, raw_total - dm_qty) if dm_qty > 0 else raw_total
 
     def _clear_pending_buy(self, symbol: str) -> bool:
         with self._state_lock:
@@ -746,6 +801,11 @@ class ScannerEngine:
 
     def _reconcile_pending_buys(self):
         """Reconcile any persisted unresolved entry clientOrderIds before scanning or allowing new entries."""
+        if (not self._is_futures()) and self.dyn3t is not None:
+            try:
+                self.dyn3t.reconcile_pending()
+            except Exception as e:
+                log.warning(f"[DYN3T RECONCILE ERROR] {e}")
         if not hasattr(self.exchange, 'reconcile_client_order_strict'):
             return
         with self._order_reconcile_lock:
@@ -984,19 +1044,17 @@ class ScannerEngine:
             return
         try:
             free_usdt = float(self.exchange.get_usdt_balance() or 0.0)
-            pos_symbols = self.risk_mgr.all_position_symbols()
-            pos_qty = {}
-            pos_fallback = {}
+            pos_symbols, pos_qty, pos_fallback = self._combined_spot_holdings()
             open_labels = []
             is_fut = self._is_futures()
-            for s in pos_symbols:
+            for s in self.risk_mgr.all_position_symbols():
                 p_ = self.risk_mgr.get_position(s)
                 if p_:
-                    pos_qty[s] = p_.quantity
-                    if p_.entry_price > 0:
-                        pos_fallback[s] = p_.entry_price
                     side_lbl = f" {getattr(p_, 'side', 'LONG')}" if is_fut else ""
                     open_labels.append(f"{s}{side_lbl}")
+            if (not is_fut) and self.dyn3t is not None:
+                for dm_lbl in self.dyn3t.summary_labels():
+                    open_labels.append(f"DM:{dm_lbl}")
             portfolio_val = free_usdt
             if hasattr(self.exchange, 'get_portfolio_value'):
                 try:
@@ -1815,6 +1873,12 @@ class ScannerEngine:
             except Exception as e:
                 log.error(f"[MONITOR SYMBOL ERROR] {symbol}: {e}", exc_info=True)
 
+        if (not self._is_futures()) and self.dyn3t is not None:
+            try:
+                self.dyn3t.monitor_tick()
+            except Exception as e:
+                log.error(f"[DYN3T MONITOR ERROR] {e}", exc_info=True)
+
     def _record_or_rollback_oco(self, symbol: str, pos, oco, stop_loss_px: float, tag: str = "OCO") -> bool:
         """Persist a newly created OCO orderListId; if persistence fails, cancel the exchange OCO
         so an untracked protective order is never left silently orphaned."""
@@ -2412,6 +2476,7 @@ def print_banner():
     if is_fut and max_t > 0:
         size_str += f" margin (${max_t * lev:.2f} notional @ {lev}x)"
     cta_on = bool(getattr(cfg, 'ENABLE_CTA_TREND_ENGINE', True))
+    dm_on = bool((not is_fut) and getattr(cfg, 'ENABLE_SPOT_DYN3T', False))
     fs_on = bool(is_fut and getattr(cfg, 'ENABLE_FUNDING_SQUEEZE_ENGINE', True))
     cap_on = (
         bool(getattr(cfg, 'FUTURES_ENABLE_CAPITULATION_LONG', False))
@@ -2421,6 +2486,8 @@ def print_banner():
     eng_parts = []
     if cta_on:
         eng_parts.append("4h CTA Trend" if is_fut else "4h CTA+ Trend")
+    if dm_on:
+        eng_parts.append(f"DYN3T (3T cap{int(round(float(getattr(cfg, 'DYN3T_MAX_EQUITY_FRAC', 0.70)) * 100))}%)")
     if fs_on:
         eng_parts.append("1h FS-Long")
     if cap_on or sh_on:
@@ -2429,7 +2496,7 @@ def print_banner():
     cta_r = float(getattr(cfg, 'CTA_RISK_PER_TRADE_PCT', 1.8 if is_fut else 2.5))
     cta_ap = float(getattr(cfg, 'CTA_APLUS_RISK_PCT', 2.5 if is_fut else 3.5))
     open_cap = float(getattr(cfg, 'MAX_TOTAL_OPEN_RISK_PCT', 5.5 if is_fut else 7.5))
-    max_dd = float(getattr(cfg, 'MAX_TOTAL_DRAWDOWN_PCT', 32.0 if is_fut else 35.0))
+    max_dd = float(getattr(cfg, 'MAX_TOTAL_DRAWDOWN_PCT', 32.0 if is_fut else (50.0 if dm_on else 35.0)))
     if getattr(cfg, 'USE_RISK_BASED_SIZING', True):
         rbs_str = f"ON (CTA {cta_r:.1f}%/{cta_ap:.1f}% A+ | Open Cap {open_cap:.1f}%)"
     else:
@@ -2487,8 +2554,18 @@ def main():
     risk_mgr.set_exchange(connector)
 
     if '--reset-breaker' in sys.argv:
-        pos_syms = risk_mgr.all_position_symbols()
+        pos_syms = list(risk_mgr.all_position_symbols())
         pos_qty = {s: risk_mgr.get_position(s).quantity for s in pos_syms if risk_mgr.get_position(s)}
+        is_fut = str(getattr(cfg, 'TRADING_MARKET', 'spot') or 'spot').lower() == 'futures'
+        if (not is_fut) and getattr(cfg, 'ENABLE_SPOT_DYN3T', False):
+            dm_tmp = Dyn3TEngine(cfg, connector, risk_mgr, None)
+            for sym, q in dm_tmp.held_quantities().items():
+                if q > 0:
+                    if sym not in pos_qty:
+                        pos_syms.append(sym)
+                        pos_qty[sym] = q
+                    else:
+                        pos_qty[sym] += q
         cur_eq = connector.get_portfolio_value(symbols=pos_syms, quantities=pos_qty)
         risk_mgr.reset_circuit_breaker(cur_eq if cur_eq > 0 else None)
         log.info(f"[CIRCUIT BREAKER RESET] Baselines reset to current equity (${cur_eq:.2f} USDT); consecutive losses and active halt cleared. Exiting.")

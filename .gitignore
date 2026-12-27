@@ -27,6 +27,8 @@ scanner_state_futures.json
 loss_state.json
 loss_state.json.tmp
 loss_state_futures.json
+dyn3t_state.json
+dyn3t_state.json.tmp
 
 # Backtest Data & Charts
 data/

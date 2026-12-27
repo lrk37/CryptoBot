@@ -47,8 +47,10 @@ def run_audit(base_dir: str = ".", check_live: bool = False, test_write: bool = 
     ap_on = bool(getattr(cfg, "ENABLE_CONVICTION_SIZING", True))
     max_open = int(getattr(cfg, "MAX_OPEN_TRADES", 3) or 3)
     open_risk_cap = float(getattr(cfg, "MAX_TOTAL_OPEN_RISK_PCT", 5.5 if is_fut else 7.5) or 0.0)
-    daily_loss_cap = float(getattr(cfg, "MAX_DAILY_LOSS", 6.0) or 6.0)
-    max_dd_cap = float(getattr(cfg, "MAX_TOTAL_DRAWDOWN_PCT", 32.0 if is_fut else 35.0) or (32.0 if is_fut else 35.0))
+    spot_dm = bool((not is_fut) and getattr(cfg, "ENABLE_SPOT_DYN3T", False))
+    daily_loss_cap = float(getattr(cfg, "MAX_DAILY_LOSS", 12.0 if spot_dm else 6.0) or (12.0 if spot_dm else 6.0))
+    default_dd = 32.0 if is_fut else (50.0 if spot_dm else 35.0)
+    max_dd_cap = float(getattr(cfg, "MAX_TOTAL_DRAWDOWN_PCT", default_dd) or default_dd)
     rbs = bool(getattr(cfg, "USE_RISK_BASED_SIZING", True))
 
     # 1. Configuration & Risk Guardrails
@@ -65,7 +67,7 @@ def run_audit(base_dir: str = ".", check_live: bool = False, test_write: bool = 
         spot_cta = bool(getattr(cfg, "ENABLE_CTA_TREND_ENGINE", True))
         spot_cap = bool(getattr(cfg, "SPOT_ENABLE_CAPITULATION_LONG", False))
         spot_eng = " + ".join(
-            [e for e, on in [("4h CTA+ Trend", spot_cta), ("15m/1h Capitulation", spot_cap)] if on]
+            [e for e, on in [("4h CTA+ Trend", spot_cta), ("DYN3T (3T)", spot_dm), ("15m/1h Capitulation", spot_cap)] if on]
         ) or "None"
         spot_maj_cnt = len(getattr(cfg, "CTA_SPOT_MAJORS", []) or [])
         spot_btc_tf = getattr(cfg, "BTC_REGIME_INTERVAL", "4h")
@@ -102,17 +104,33 @@ def run_audit(base_dir: str = ".", check_live: bool = False, test_write: bool = 
     trade_fn = str(base / getattr(cfg, "TRADE_LOG_FILE", "trade_log.json"))
     loss_fn = str(base / getattr(cfg, "LOSS_STATE_FILE", "loss_state.json"))
     scan_fn = str(base / getattr(cfg, "SCANNER_STATE_FILE", "scanner_state.json"))
+    dm_fn = str(base / getattr(cfg, "DYN3T_STATE_FILE", "dyn3t_state.json"))
 
     positions, pos_exists, pos_err = _load_json(pos_fn, {})
     trades, tr_exists, tr_err = _load_json(trade_fn, [])
     loss_state, ls_exists, ls_err = _load_json(loss_fn, {})
     scan_state, sc_exists, sc_err = _load_json(scan_fn, {})
+    dm_state, dm_exists, dm_err = _load_json(dm_fn, {}) if (not is_fut) else ({}, False, None)
 
-    for label, err in [("positions", pos_err), ("trade_log", tr_err), ("loss_state", ls_err), ("scanner_state", sc_err)]:
+    for label, err in [("positions", pos_err), ("trade_log", tr_err), ("loss_state", ls_err), ("scanner_state", sc_err), ("dyn3t_state", dm_err)]:
         if err:
             issues.append(f"Corrupted JSON in {label} file: {err}")
-    if not any([pos_err, tr_err, ls_err, sc_err]):
+    if not any([pos_err, tr_err, ls_err, sc_err, dm_err]):
         passes.append("All local JSON state files are valid and readable.")
+
+    dm_qty_map = {}
+    dm_leg_cnt = 0
+    if not is_fut and isinstance(dm_state, dict):
+        for tr in (dm_state.get("tranches") or []):
+            if not isinstance(tr, dict):
+                continue
+            for sym, leg in tr.items():
+                if not isinstance(leg, dict):
+                    continue
+                q = float(leg.get("qty", 0.0) or 0.0)
+                if q > 0:
+                    dm_qty_map[str(sym)] = dm_qty_map.get(str(sym), 0.0) + q
+                    dm_leg_cnt += 1
 
     open_risk_usdt = 0.0
     for sym, p in (positions or {}).items():
@@ -148,6 +166,13 @@ def run_audit(base_dir: str = ".", check_live: bool = False, test_write: bool = 
             free_u = float(conn.get_usdt_balance() or 0.0)
             pos_syms = list((positions or {}).keys())
             pos_qty = {s: float(positions[s].get("quantity", 0.0) or 0.0) for s in pos_syms}
+            if not is_fut:
+                for dsym, dq in dm_qty_map.items():
+                    if dsym not in pos_qty:
+                        pos_syms.append(dsym)
+                        pos_qty[dsym] = dq
+                    else:
+                        pos_qty[dsym] += dq
             eq_u = float(conn.get_portfolio_value(symbols=pos_syms, quantities=pos_qty) or free_u)
             live_summary = {"equity_usdt": round(eq_u, 2), "free_usdt": round(free_u, 2)}
             passes.append(f"Live Binance connection OK | Equity=${eq_u:.2f} USDT (Free=${free_u:.2f} USDT)")
@@ -238,9 +263,11 @@ def run_audit(base_dir: str = ".", check_live: bool = False, test_write: bool = 
                             f"Spot Testnet BNB balance: {float(bnb_res.get('bnb_free', 0.0) or 0.0):.6f} BNB (informational on Testnet)."
                         )
 
-                # Spot holdings vs local positions.json
-                for sym, p in (positions or {}).items():
-                    expected_qty = float(p.get("quantity", 0.0) or 0.0)
+                # Spot holdings vs local positions.json (+ dyn3t_state.json when DYN3T active)
+                combined_expected = {s: float(p.get("quantity", 0.0) or 0.0) for s, p in (positions or {}).items()}
+                for dsym, dq in dm_qty_map.items():
+                    combined_expected[dsym] = combined_expected.get(dsym, 0.0) + dq
+                for sym, expected_qty in combined_expected.items():
                     base_asset = sym.removesuffix("USDT")
                     if base_asset in bal_map:
                         held_total = bal_map[base_asset]["total"]
@@ -250,7 +277,7 @@ def run_audit(base_dir: str = ".", check_live: bool = False, test_write: bool = 
                         held_total = 0.0
                     if expected_qty > 0 and held_total < expected_qty * 0.9:
                         issues.append(
-                            f"SPOT HOLDING MISMATCH for {sym}: {pos_fn} expects {expected_qty:.6f} {base_asset}, "
+                            f"SPOT HOLDING MISMATCH for {sym}: local state expects {expected_qty:.6f} {base_asset}, "
                             f"but Binance Spot holds {held_total:.6f} (free+locked)!"
                         )
                     else:
@@ -259,7 +286,7 @@ def run_audit(base_dir: str = ".", check_live: bool = False, test_write: bool = 
                         )
 
                 # Detect untracked non-dust Spot holdings
-                tracked_bases = {s.removesuffix("USDT").upper() for s in (positions or {})}
+                tracked_bases = {s.removesuffix("USDT").upper() for s in combined_expected}
                 ignored_bases = {
                     "USDT", "BNB", "USDC", "BUSD", "TUSD", "FDUSD", "DAI",
                     "USDS", "USDP", "RLUSD", "EUR", "EURI", "AEUR", "GBP",
@@ -338,7 +365,7 @@ def run_audit(base_dir: str = ".", check_live: bool = False, test_write: bool = 
                                 f"Untracked live Spot OCO open on Binance: {osym} (orderListId={lid}) not in {pos_fn}."
                             )
 
-                if not positions and not untracked_spot:
+                if not combined_expected and not untracked_spot:
                     passes.append("Exchange <-> local Spot position state 100% in sync (0 open positions).")
         except Exception as e:
             issues.append(f"Live Binance reconciliation check failed: {e}")
@@ -415,6 +442,7 @@ def run_audit(base_dir: str = ".", check_live: bool = False, test_write: bool = 
         "warnings": warnings,
         "passes": passes,
         "open_count": len(positions or {}),
+        "dyn3t_leg_count": dm_leg_cnt,
         "open_stop_risk_usdt": round(open_risk_usdt, 4),
         "loss_state": loss_state,
         "live": live_summary,
@@ -436,7 +464,8 @@ def print_audit_report(res: dict):
         print(f"  [FAIL] {err}")
 
     print("-" * 70)
-    print(f"  Open Positions : {res['open_count']} | Active Open Stop-Risk: ${res['open_stop_risk_usdt']:.2f} USDT")
+    dm_cnt_str = f" | DYN3T Legs: {res.get('dyn3t_leg_count', 0)}" if res.get("dyn3t_leg_count", 0) > 0 else ""
+    print(f"  Open Positions : {res['open_count']}{dm_cnt_str} | Active Open Stop-Risk: ${res['open_stop_risk_usdt']:.2f} USDT")
     ls = res.get("loss_state") or {}
     if ls:
         print(

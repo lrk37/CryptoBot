@@ -516,7 +516,8 @@ class TestC6AndC7SizingConfigAndRiskCap(BaseTempTest):
         self.assertEqual(active_kv.get("CTA_APLUS_RISK_PCT"), "3.5")
         self.assertEqual(active_kv.get("MAX_TOTAL_OPEN_RISK_PCT"), "7.5")
         self.assertNotEqual(active_kv.get("MAX_TOTAL_DRAWDOWN_PCT"), "32.0")
-        self.assertEqual(active_kv.get("MAX_TOTAL_DRAWDOWN_PCT"), "35.0")
+        self.assertEqual(active_kv.get("MAX_TOTAL_DRAWDOWN_PCT"), "50.0")
+        self.assertEqual(active_kv.get("ENABLE_SPOT_DYN3T"), "True")
         self.assertEqual(active_kv.get("SPOT_ENABLE_CAPITULATION_LONG"), "False")
         self.assertEqual(active_kv.get("BTC_REGIME_INTERVAL"), "4h")
         self.assertEqual(active_kv.get("BTC_REGIME_EMA_PERIOD"), "180")
@@ -991,8 +992,17 @@ class TestOptionSASpotUpgrade(BaseTempTest):
         self.assertAlmostEqual(c.CTA_RISK_PER_TRADE_PCT, 2.5)
         self.assertAlmostEqual(c.CTA_APLUS_RISK_PCT, 3.5)
         self.assertAlmostEqual(c.MAX_TOTAL_OPEN_RISK_PCT, 7.5)
-        self.assertAlmostEqual(c.MAX_TOTAL_DRAWDOWN_PCT, 35.0)
+        self.assertTrue(c.ENABLE_SPOT_DYN3T)
+        self.assertAlmostEqual(c.MAX_DAILY_LOSS, 12.0)
+        self.assertAlmostEqual(c.MAX_TOTAL_DRAWDOWN_PCT, 50.0)
         self.assertEqual(c.CONSECUTIVE_LOSS_COOLDOWN_SEC, 14400)
+
+        # Pure Option S-A (ENABLE_SPOT_DYN3T=False) retains exact T3 6%/35% breaker defaults
+        with mock.patch.dict(os.environ, {"ENABLE_SPOT_DYN3T": "False"}):
+            c_no_dm = self._load_fresh_config("spot")
+        self.assertFalse(c_no_dm.ENABLE_SPOT_DYN3T)
+        self.assertAlmostEqual(c_no_dm.MAX_DAILY_LOSS, 6.0)
+        self.assertAlmostEqual(c_no_dm.MAX_TOTAL_DRAWDOWN_PCT, 35.0)
 
     def test_futures_defaults_100pct_unchanged(self):
         from risk_manager import cta_ewma_speeds
@@ -1189,31 +1199,33 @@ class TestOptionSASpotUpgrade(BaseTempTest):
         tn.startup_heartbeat(portfolio_val=1000.0, free_usdt=1000.0, peak_val=1000.0, open_positions=[], stats={})
         self.assertEqual(len(sent), 1)
         self.assertIn("4h CTA+ Trend", sent[0])
+        self.assertIn("DYN3T (3T)", sent[0])
         self.assertNotIn("15m/1h Sniper", sent[0])
-        self.assertIn("7.5% Open Risk | 35.0% Max DD", sent[0])
+        self.assertIn("7.5% Open Risk | 50.0% Max DD", sent[0])
         self.assertIn("0 / 3", sent[0])
 
-        # 2. bot.print_banner() logs accurate Option S-A Spot settings
+        # 2. bot.print_banner() logs accurate Option S-A + DYN3T Spot settings
         logged = []
         with mock.patch.object(bot_mod, "cfg", cfg), \
              mock.patch.object(bot_mod.log, "info", side_effect=lambda m: logged.append(str(m))):
             bot_mod.print_banner()
         banner_txt = "\n".join(logged)
         self.assertIn("4h CTA+ Trend", banner_txt)
+        self.assertIn("DYN3T", banner_txt)
         self.assertNotIn("15m/1h Sniper", banner_txt)
         self.assertIn("Max Open: 3", banner_txt)
         self.assertIn("4h EMA180", banner_txt)
-        self.assertIn("35.0% peak DD", banner_txt)
+        self.assertIn("50.0% peak DD", banner_txt)
         self.assertIn("7.5% open risk", banner_txt)
         self.assertIn("Init SL 3.5x / Trail 2.8x ATR | TP 60.0%", banner_txt)
 
-        # 3. audit.run_audit() passes cleanly on Spot Option S-A T3 with 0 open-risk warnings!
+        # 3. audit.run_audit() passes cleanly on Spot Option S-A + DYN3T with 0 open-risk warnings!
         with mock.patch.object(audit_mod, "cfg", cfg):
             aud = audit_mod.run_audit(base_dir=self.tmp, check_live=False)
         self.assertTrue(aud["ok"])
         self.assertFalse(any("MAX_TOTAL_OPEN_RISK_PCT" in w for w in aud["warnings"]), f"Unexpected warnings: {aud['warnings']}")
-        self.assertTrue(any("7.5% total open risk" in p and "35.0% peak DD (3 max slots)" in p for p in aud["passes"]))
-        self.assertTrue(any("4h CTA+ Trend (25 majors excl. BNBUSDT | BTC 4h EMA180)" in p for p in aud["passes"]))
+        self.assertTrue(any("7.5% total open risk" in p and "50.0% peak DD (3 max slots)" in p for p in aud["passes"]))
+        self.assertTrue(any("4h CTA+ Trend + DYN3T (3T) (25 majors excl. BNBUSDT | BTC 4h EMA180)" in p for p in aud["passes"]))
 
 
 if __name__ == "__main__":

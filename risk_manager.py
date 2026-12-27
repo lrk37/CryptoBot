@@ -1323,3 +1323,44 @@ class RiskManager:
 
         log.info(f"[TRADE LOGGED] {pos.symbol} | Exit: {exit_price:.6f} | PnL: {pnl_pct:+.2f}% gross / {net_pnl_pct:+.2f}% net (${net_pnl_usdt:+.4f}) | Final Score: {pos.entry_score:.0f} (Raw: {raw_score:.0f}, Pen: {pump_penalty:.0f}) | MFE: {mfe:+.2f}% | MAE: {mae:+.2f}% | Reason: {reason}")
         return True
+
+    def record_external_trade(
+        self,
+        symbol: str,
+        entry_price: float,
+        exit_price: float,
+        quantity: float,
+        reason: str,
+        kind: str = 'dyn3t',
+        timeframe: str = '14d',
+        open_time: float = None,
+        entry_reason: str = '',
+        fill_id: str = None,
+    ) -> bool:
+        """Record a closed Spot sub-engine trade (e.g. DYN3T) into trade_log.json without altering CTA+ consecutive-loss streaks."""
+        if entry_price <= 0 or exit_price <= 0 or quantity <= 0:
+            return False
+        with self._lock:
+            if fill_id and any(
+                t.get('fill_id') == fill_id and t.get('symbol') == symbol
+                for t in self._trade_log
+            ):
+                return True
+            pos = Position(
+                symbol=symbol,
+                entry_price=float(entry_price),
+                quantity=float(quantity),
+                stop_loss=0.0,
+                take_profit=0.0,
+                trailing=False,
+                trailing_offset=0.0,
+                highest_price=max(float(entry_price), float(exit_price)),
+                lowest_price=min(float(entry_price), float(exit_price)),
+                kind=kind,
+                open_time=float(open_time if open_time is not None else time.time()),
+                entry_reason=entry_reason or f"{kind} rotation",
+                entry_score=0.0,
+                details={'timeframe': timeframe, 'leverage': 1},
+                side='LONG',
+            )
+            return self._log_trade(pos, float(exit_price), reason, fill_id=fill_id)
